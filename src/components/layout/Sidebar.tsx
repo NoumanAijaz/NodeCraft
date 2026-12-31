@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { useDiagramStore, getAbsolutePosition } from '../../store/useDiagramStore';
+import { getDefaultNodeDimensions } from '../../utils/diagram';
 import type { ShapeType } from '../../types/diagram';
-import { Square, Circle, Diamond, StickyNote, Type, Database, Image as ImageIcon, PanelTop, CreditCard, LayoutList, Locate, Search, ChevronRight } from 'lucide-react';
+import { Square, Circle, Diamond, StickyNote, Type, Database, Image as ImageIcon, PanelTop, CreditCard, LayoutList, Locate, Search, ChevronRight, PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 
 interface ShapeInfo {
   type: ShapeType;
@@ -18,6 +19,7 @@ export function Sidebar() {
   const [bulkText, setBulkText] = useState('');
   const [activeTab, setActiveTab] = useState<'shapes' | 'outline'>('shapes');
   const [searchTerm, setSearchTerm] = useState('');
+  const [collapsed, setCollapsed] = useState(false);
   const addNode = useDiagramStore((state) => state.addNode);
   const nodes = useDiagramStore((state) => state.nodes);
   const rfInstance = useDiagramStore((state) => state.reactFlowInstance);
@@ -34,14 +36,32 @@ export function Sidebar() {
     });
   
   const handleFrameClick = (frameId: string) => {
-    const frame = frameNodes.find(n => n.id === frameId);
-    if (!frame || !rfInstance) return;
+    const store = useDiagramStore.getState();
+    const inst = store.reactFlowInstance || rfInstance;
+    const allNodes = store.nodes;
+    const frame = allNodes.find(n => n.id === frameId);
+    if (!frame || !inst) return;
+    const targetPortalId = (frame.data as any)?.portalId || null;
+    if (store.activeCanvasId !== targetPortalId) {
+      const temporal = useDiagramStore.temporal.getState();
+      const wasTracking = temporal.isTracking;
+      if (wasTracking) temporal.pause();
+      try {
+        useDiagramStore.setState({
+          activeCanvasId: targetPortalId,
+          nodes: allNodes.map((n) => (n.selected ? { ...n, selected: false } : n)),
+          edges: store.edges.map((e) => (e.selected ? { ...e, selected: false } : e)),
+        });
+      } finally {
+        if (wasTracking) temporal.resume();
+      }
+    }
     // Prefer measured dimensions — after a NodeResizer resize, `frame.width`
     // may be stale while `frame.measured.width` reflects the actual on-screen size.
     const w = frame.measured?.width || frame.width || 400;
     const h = frame.measured?.height || frame.height || 400;
-    const absPos = getAbsolutePosition(frame, nodes);
-    rfInstance.fitBounds(
+    const absPos = getAbsolutePosition(frame, allNodes);
+    inst.fitBounds(
       { x: absPos.x, y: absPos.y, width: w, height: h },
       { duration: 800, padding: 0.1 }
     );
@@ -80,24 +100,54 @@ export function Sidebar() {
     event.dataTransfer.effectAllowed = 'move';
   };
 
-  const handleStickerClick = (emoji: string) => {
-    if (isLocked) return;
+  const getViewportCenter = () => {
     const rect = document.querySelector('.react-flow')?.getBoundingClientRect();
     const centerX = rect ? rect.left + rect.width / 2 : window.innerWidth / 2;
     const centerY = rect ? rect.top + rect.height / 2 : window.innerHeight / 2;
-    const position = rfInstance ? rfInstance.screenToFlowPosition({ x: centerX, y: centerY }) : { x: 300, y: 300 };
+    const inst = useDiagramStore.getState().reactFlowInstance || rfInstance;
+    return inst ? inst.screenToFlowPosition({ x: centerX, y: centerY }) : { x: 300, y: 300 };
+  };
+
+  const handleShapeClick = (shapeType: ShapeType) => {
+    const store = useDiagramStore.getState();
+    if (store.isLocked) return;
+    const center = getViewportCenter();
+    const { width, height } = getDefaultNodeDimensions(shapeType);
+    addNode(
+      shapeType,
+      { x: center.x - width / 2, y: center.y - height / 2 },
+      { portalId: store.activeCanvasId || undefined }
+    );
+  };
+
+  const handleStickerClick = (emoji: string) => {
+    const store = useDiagramStore.getState();
+    if (store.isLocked) return;
+    const center = getViewportCenter();
+    const { width, height } = getDefaultNodeDimensions('sticker');
+    const position = { x: center.x - width / 2, y: center.y - height / 2 };
     const randomRot = Math.floor(Math.random() * 16 - 8);
-    addNode('sticker', position, { stickerEmoji: emoji, label: emoji, rotation: randomRot });
+    addNode('sticker', position, {
+      stickerEmoji: emoji,
+      label: emoji,
+      rotation: randomRot,
+      portalId: store.activeCanvasId || undefined,
+    });
   };
 
   const handleBulkSubmit = () => {
-    if (isLocked) return;
+    const store = useDiagramStore.getState();
+    if (store.isLocked) return;
     const lines = bulkText.split('\n').map(l => l.trim()).filter(l => l.length > 0);
     if (lines.length === 0) return;
 
-    const startX = 200;
-    const startY = 200;
     const cols = Math.ceil(Math.sqrt(lines.length));
+    const rows = Math.ceil(lines.length / cols);
+    const { width: stickyW, height: stickyH } = getDefaultNodeDimensions('sticky');
+    const step = 180;
+    const center = getViewportCenter();
+    const startX = Math.round(center.x - ((cols - 1) * step + stickyW) / 2);
+    const startY = Math.round(center.y - ((rows - 1) * step + stickyH) / 2);
 
     // IMPORTANT: calling addNode() in a loop is buggy because each call
     // deselects all previously-added nodes (see store). To keep all the new
@@ -108,18 +158,19 @@ export function Sidebar() {
     const projectedPositions = lines.map((line, index) => {
       const col = index % cols;
       const row = Math.floor(index / cols);
-      return { x: startX + col * 180, y: startY + row * 180, label: line };
+      return { x: startX + col * step, y: startY + row * step, label: line };
     });
 
     // First, deselect everything so the first addNode() doesn't fight with
     // currently-selected nodes.
-    useDiagramStore.getState().selectNode(null);
+    store.selectNode(null);
 
     const newIds: string[] = [];
+    const portalId = store.activeCanvasId || undefined;
     projectedPositions.forEach((p) => {
       // addNode returns void, so we read the latest node id right after.
       const before = useDiagramStore.getState().nodes;
-      addNode('sticky', { x: p.x, y: p.y }, { label: p.label });
+      addNode('sticky', { x: p.x, y: p.y }, { label: p.label, portalId });
       const after = useDiagramStore.getState().nodes;
       // The new node is whichever id appears in `after` but not in `before`.
       const newId = after.find(n => !before.some(b => b.id === n.id))?.id;
@@ -157,10 +208,33 @@ export function Sidebar() {
     ? shapes.filter(s => s.label.toLowerCase().includes(searchTerm.toLowerCase()) || s.description.toLowerCase().includes(searchTerm.toLowerCase()))
     : shapes;
 
+  if (collapsed) {
+    return (
+      <aside className="w-11 border-r border-gray-200/80 dark:border-gray-800/80 bg-white dark:bg-slate-950 h-full flex flex-col items-center py-2.5 z-50 shrink-0">
+        <button
+          type="button"
+          onClick={() => setCollapsed(false)}
+          className="p-2 text-gray-500 dark:text-gray-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-gray-100 dark:hover:bg-slate-800 rounded-lg transition-colors"
+          title="Expand sidebar"
+          aria-label="Expand sidebar"
+        >
+          <PanelLeftOpen size={16} />
+        </button>
+      </aside>
+    );
+  }
+
   return (
-    <aside className="w-60 border-r border-gray-200/80 dark:border-gray-800/80 bg-white dark:bg-slate-950 h-full flex flex-col z-50 overflow-hidden">
+    <aside
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && (e.target as HTMLElement)?.tagName === 'BUTTON') {
+          e.stopPropagation();
+        }
+      }}
+      className="w-60 border-r border-gray-200/80 dark:border-gray-800/80 bg-white dark:bg-slate-950 h-full flex flex-col z-50 overflow-hidden shrink-0"
+    >
       {/* Tabs */}
-      <div className="flex border-b border-gray-200/80 dark:border-gray-800/80 bg-gray-50/80 dark:bg-slate-900/80">
+      <div className="flex items-center border-b border-gray-200/80 dark:border-gray-800/80 bg-gray-50/80 dark:bg-slate-900/80">
         <button 
           onClick={() => setActiveTab('shapes')}
           className={`flex-1 py-2.5 text-[11px] font-semibold uppercase tracking-wider transition-all relative ${activeTab === 'shapes' ? 'text-blue-600 dark:text-blue-400' : 'text-gray-400 dark:text-gray-500 hover:text-gray-600 dark:hover:text-gray-300'}`}
@@ -174,6 +248,15 @@ export function Sidebar() {
         >
           Outline
           {activeTab === 'outline' && <div className="absolute bottom-0 left-3 right-3 h-0.5 bg-blue-500 dark:bg-blue-400 rounded-full" />}
+        </button>
+        <button
+          type="button"
+          onClick={() => setCollapsed(true)}
+          className="px-2 py-2.5 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 transition-colors"
+          title="Collapse sidebar"
+          aria-label="Collapse sidebar"
+        >
+          <PanelLeftClose size={14} />
         </button>
       </div>
 
@@ -228,17 +311,28 @@ export function Sidebar() {
             
             <div className="flex flex-col gap-1">
               {filteredShapes.map((shape) => (
-                <div
+                <button
                   key={shape.type}
-                  className="
-                    flex items-center gap-2.5 px-2.5 py-2 rounded-lg
+                  type="button"
+                  aria-label={shape.label}
+                  aria-disabled={isLocked}
+                  title={isLocked ? 'Canvas is locked' : `Click or drag to place ${shape.label}`}
+                  className={`
+                    w-full text-left flex items-center gap-2.5 px-2.5 py-2 rounded-lg
                     border border-transparent
-                    hover:border-gray-200 dark:hover:border-gray-700
-                    hover:bg-gray-50 dark:hover:bg-slate-900
-                    cursor-grab active:cursor-grabbing
-                    transition-all duration-150 group
-                    hover:translate-x-0.5 relative
-                  "
+                    transition-all duration-150 group relative
+                    focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40
+                    ${isLocked
+                      ? 'opacity-50 cursor-not-allowed'
+                      : 'hover:border-gray-200 dark:hover:border-gray-700 hover:bg-gray-50 dark:hover:bg-slate-900 cursor-grab active:cursor-grabbing hover:translate-x-0.5'}
+                  `}
+                  onClick={() => handleShapeClick(shape.type)}
+                  onKeyDown={(e) => {
+                    // Prevent Canvas's window Enter listener (addSiblingNode) from swallowing button activation.
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.stopPropagation();
+                    }
+                  }}
                   onDragStart={(event) => onDragStart(event, shape.type)}
                   draggable={!isLocked}
                 >
@@ -246,7 +340,7 @@ export function Sidebar() {
                   <div className={`absolute left-0 top-2 bottom-2 w-0.5 rounded-full ${shape.accentColor} opacity-0 group-hover:opacity-100 transition-opacity`} />
                   
                   {/* Icon */}
-                  <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-gray-50 dark:bg-slate-800 group-hover:bg-white dark:group-hover:bg-slate-700 border border-gray-100 dark:border-gray-800 group-hover:border-gray-200 dark:group-hover:border-gray-600 transition-all shadow-sm group-hover:shadow">
+                  <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-gray-50 dark:bg-slate-800 group-hover:bg-white dark:group-hover:bg-slate-700 border border-gray-100 dark:border-gray-800 group-hover:border-gray-200 dark:group-hover:border-gray-600 transition-all shadow-sm group-hover:shadow shrink-0">
                     <div className="text-gray-500 dark:text-gray-400 group-hover:text-gray-700 dark:group-hover:text-gray-200 transition-colors">
                       {shape.icon}
                     </div>
@@ -259,8 +353,8 @@ export function Sidebar() {
                   </div>
 
                   {/* Drag hint */}
-                  <ChevronRight size={12} className="text-gray-300 dark:text-gray-700 opacity-0 group-hover:opacity-100 transition-opacity" />
-                </div>
+                  <ChevronRight size={12} className="text-gray-300 dark:text-gray-700 opacity-0 group-hover:opacity-100 transition-opacity shrink-0" />
+                </button>
               ))}
             </div>
 
@@ -277,8 +371,16 @@ export function Sidebar() {
             <div className="mb-1">
               {!showBulkAdd ? (
                 <button
-                  onClick={() => setShowBulkAdd(true)}
-                  className="w-full py-2 px-3 text-[11px] bg-gray-50 dark:bg-slate-900 hover:bg-gray-100 dark:hover:bg-slate-800 text-gray-600 dark:text-gray-300 border border-dashed border-gray-200 dark:border-gray-800 rounded-lg font-medium transition-colors flex items-center justify-center gap-1.5"
+                  type="button"
+                  aria-disabled={isLocked}
+                  title={isLocked ? 'Canvas is locked' : undefined}
+                  onClick={() => {
+                    if (useDiagramStore.getState().isLocked) return;
+                    setShowBulkAdd(true);
+                  }}
+                  className={`w-full py-2 px-3 text-[11px] bg-gray-50 dark:bg-slate-900 text-gray-600 dark:text-gray-300 border border-dashed border-gray-200 dark:border-gray-800 rounded-lg font-medium transition-colors flex items-center justify-center gap-1.5 ${
+                    isLocked ? 'opacity-50 cursor-not-allowed' : 'hover:bg-gray-100 dark:hover:bg-slate-800'
+                  }`}
                 >
                   <StickyNote size={12} />
                   Bulk Add Notes
@@ -295,7 +397,7 @@ export function Sidebar() {
                   <div className="flex items-center justify-between">
                     <span className="text-[10px] text-gray-400">{bulkLineCount} note{bulkLineCount !== 1 ? 's' : ''}</span>
                     <div className="flex gap-1.5">
-                      <button onClick={handleBulkSubmit} disabled={bulkLineCount === 0} className="px-2.5 py-1 text-[11px] bg-blue-500 text-white rounded-md font-medium hover:bg-blue-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
+                      <button onClick={handleBulkSubmit} disabled={isLocked || bulkLineCount === 0} className="px-2.5 py-1 text-[11px] bg-blue-500 text-white rounded-md font-medium hover:bg-blue-600 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
                         Create
                       </button>
                       <button onClick={() => { setShowBulkAdd(false); setBulkText(''); }} className="px-2 py-1 text-[11px] bg-gray-200 dark:bg-slate-700 text-gray-600 dark:text-gray-300 rounded-md font-medium hover:bg-gray-300 dark:hover:bg-slate-600 transition-colors">
@@ -319,11 +421,17 @@ export function Sidebar() {
                 {stickers.map((st) => (
                   <button
                     key={st.emoji}
+                    type="button"
+                    aria-disabled={isLocked}
                     draggable={!isLocked}
                     onDragStart={(e) => onStickerDragStart(e, st.emoji)}
                     onClick={() => handleStickerClick(st.emoji)}
-                    className="w-9 h-9 flex items-center justify-center text-lg rounded-md hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm transition-all active:scale-90 cursor-grab border border-transparent hover:border-gray-200 dark:hover:border-gray-700"
-                    title={`Drag or click to place ${st.label}`}
+                    className={`w-9 h-9 flex items-center justify-center text-lg rounded-md transition-all border border-transparent ${
+                      isLocked
+                        ? 'opacity-50 cursor-not-allowed'
+                        : 'hover:bg-white dark:hover:bg-slate-800 hover:shadow-sm active:scale-90 cursor-grab hover:border-gray-200 dark:hover:border-gray-700'
+                    }`}
+                    title={isLocked ? 'Canvas is locked' : `Drag or click to place ${st.label}`}
                   >
                     {st.emoji}
                   </button>

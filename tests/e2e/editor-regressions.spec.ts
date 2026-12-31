@@ -34,6 +34,153 @@ function shape(id: string, label: string, x = 0, borderColor = '#94a3b8') {
   };
 }
 
+async function openCanvasFixture(page: Page, nodes: object[], edges: object[] = []) {
+  await page.addInitScript(() => localStorage.setItem('nodecraft_token', 'canvas-test'));
+  await page.route(/^https:\/\/fonts\.(googleapis|gstatic)\.com\//, route => route.abort());
+  await page.route('**/api/auth/me', route => route.fulfill({ json: { user: { id: 1, username: 'canvas' } } }));
+  const project = { id: 'canvas-test', name: 'Canvas test', revision: '1', data: { nodes, edges } };
+  await page.route('**/api/projects/canvas-test', route => route.fulfill({
+    json: route.request().method() === 'GET' ? { project } : { revision: '2' },
+  }));
+  await page.goto('/project/canvas-test');
+}
+
+test('custom fill is painted on canvas shapes and in the minimap', async ({ page }) => {
+  const types = ['rectangle', 'circle', 'diamond', 'cylinder', 'sticky', 'image', 'text', 'portal', 'frame', 'card'];
+  const nodes = types.map((type, i) => ({
+    ...shape(type, type),
+    position: { x: (i % 5) * 260, y: Math.floor(i / 5) * 160 },
+    data: { shapeType: type, label: type, color: type === 'rectangle' ? '#ffffff' : '#137b68' },
+  }));
+  await openCanvasFixture(page, nodes);
+  await page.locator('.react-flow__node[data-id="rectangle"]').click();
+  await page.getByTitle('Custom Fill Color', { exact: true }).fill('#137b68');
+  const rgb = 'rgb(19, 123, 104)';
+  await expect(page.locator('.react-flow__minimap-node.selected')).toHaveCSS('fill', rgb);
+  for (const type of types) {
+    const node = page.locator(`.react-flow__node[data-id="${type}"]`);
+    if (type === 'diamond' || type === 'cylinder') {
+      const body = node.locator(type === 'diamond' ? 'polygon' : 'svg path').first();
+      await expect.soft(body, type).toHaveCSS('fill', rgb);
+      if (type === 'cylinder') await expect.soft(node.locator('ellipse')).toHaveCSS('fill', rgb);
+    } else {
+      const surface = node.locator(':scope > div > div').filter({ hasText: type === 'image' ? 'Double-click to upload' : type });
+      await expect.soft(surface, type).toHaveCSS('background-color', rgb);
+    }
+  }
+});
+
+test('Curve and Straight connectors turn outward between aligned same-side handles', async ({ page }) => {
+  const nodes = [shape('a', 'A'), { ...shape('b', 'B'), position: { x: 0, y: 240 } }, shape('c', 'C', 400)];
+  const edges = (['left', 'right', 'top', 'bottom'] as const).flatMap(face =>
+    ['default', 'straight'].map(type => ({
+      id: `${type}-${face}`, source: 'a', target: face === 'left' || face === 'right' ? 'b' : 'c',
+      sourceHandle: face, targetHandle: face, type, markerEnd: { type: 'arrowclosed' },
+      data: { sourceRatio: 0.25, targetRatio: 0.75 },
+    })));
+  await openCanvasFixture(page, nodes, edges);
+  for (const edge of edges) {
+    const path = page.locator(`.react-flow__edge-path[id="${edge.id}"]`);
+    await expect(path).toHaveCount(1);
+    const offsets = await path.evaluate((el, face) => {
+      const p = el as SVGPathElement;
+      const length = p.getTotalLength();
+      const normal = (point: DOMPoint) => {
+        if (face === 'left') return -point.x;
+        if (face === 'right') return point.x;
+        return face === 'top' ? -point.y : point.y;
+      };
+      return [
+        normal(p.getPointAtLength(2)) - normal(p.getPointAtLength(0)),
+        normal(p.getPointAtLength(length / 2)) - normal(p.getPointAtLength(0)),
+        normal(p.getPointAtLength(length - 2)) - normal(p.getPointAtLength(length)),
+      ];
+    }, edge.sourceHandle);
+    expect.soft(offsets[0], edge.id).toBeGreaterThan(1);
+    expect.soft(offsets[1], edge.id).toBeGreaterThan(15);
+    expect.soft(offsets[2], edge.id).toBeGreaterThan(1);
+  }
+});
+
+test('Bezier connectors bend arrowheads cleanly on tight fanout angles', async ({ page }) => {
+  const nodes = [
+    { ...shape('src', 'Source', 40), position: { x: 40, y: 400 }, width: 120, height: 44 },
+    { ...shape('top', 'Top', 250), position: { x: 250, y: 60 }, width: 140, height: 44 },
+    { ...shape('mid', 'Mid', 250), position: { x: 250, y: 400 }, width: 140, height: 44 },
+  ];
+  const edges = [
+    {
+      id: 'tight-top', source: 'src', target: 'top',
+      sourceHandle: 'right', targetHandle: 'left', type: 'default',
+      style: { strokeWidth: 2, stroke: '#94a3b8' },
+      markerEnd: { type: 'arrowclosed', width: 20, height: 20, color: '#94a3b8' },
+    },
+    {
+      id: 'flat-mid', source: 'src', target: 'mid',
+      sourceHandle: 'right', targetHandle: 'left', type: 'default',
+      style: { strokeWidth: 2, stroke: '#94a3b8' },
+      markerEnd: { type: 'arrowclosed', width: 20, height: 20, color: '#94a3b8' },
+    },
+  ];
+  await openCanvasFixture(page, nodes, edges);
+
+  const inspectEndAngle = async (edgeId: string) => {
+    const path = page.locator(`.react-flow__edge-path[id="${edgeId}"]`);
+    await expect(path).toHaveCount(1);
+    return path.evaluate((el) => {
+      const p = el as SVGPathElement;
+      const len = p.getTotalLength();
+      const tip = p.getPointAtLength(len);
+      const base = p.getPointAtLength(Math.max(0, len - 8));
+      const before = p.getPointAtLength(Math.max(0, len - 16));
+      const tailAngle = (Math.atan2(base.y - tip.y, tip.x - base.x) * 180) / Math.PI;
+      const entryAngle = (Math.atan2(before.y - base.y, base.x - before.x) * 180) / Math.PI;
+      return { tailAngle, entryAngle, diff: Math.abs(entryAngle - tailAngle) };
+    });
+  };
+
+  const tight = await inspectEndAngle('tight-top');
+  expect(tight.tailAngle).toBeGreaterThan(20);
+  expect(tight.tailAngle).toBeLessThanOrEqual(38.5);
+  expect(tight.diff).toBeLessThan(8);
+
+  const flat = await inspectEndAngle('flat-mid');
+  expect(Math.abs(flat.tailAngle)).toBeLessThan(1);
+});
+
+test('Shift+Enter creates a multi-line label that stays multi-line after committing', async ({ page }) => {
+  const nodes = [
+    { ...shape('box', 'Initial', 100), width: 220, height: 100 },
+  ];
+  await openCanvasFixture(page, nodes);
+
+  const node = page.locator('.react-flow__node[data-id="box"]');
+  await expect(node).toBeVisible();
+  await node.getByText('Initial', { exact: true }).dblclick();
+
+  const textarea = node.locator('textarea');
+  await expect(textarea).toBeFocused();
+  await textarea.fill('');
+  await page.keyboard.type('First line');
+  await page.keyboard.press('Shift+Enter');
+  await page.keyboard.type('Second line');
+  await page.keyboard.press('Enter');
+
+  await expect(textarea).toHaveCount(0);
+  const labelDiv = node.locator('div', { hasText: 'First line' }).filter({ hasText: 'Second line' }).last();
+  await expect(labelDiv).toBeVisible();
+  await expect(labelDiv).toHaveCSS('white-space', 'pre-wrap');
+
+  const lineRects = await labelDiv.evaluate((el) => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return Array.from(range.getClientRects()).map((r) => ({ top: Math.round(r.top), height: Math.round(r.height) }));
+  });
+  // Two distinct vertical lines -> at least two distinct top y-coordinates
+  const distinctTops = new Set(lineRects.map((r) => r.top));
+  expect(distinctTops.size).toBeGreaterThanOrEqual(2);
+});
+
 test('competing clients cannot save or restore against an old revision', async ({ page }) => {
   const headers = await createSession(page);
   const id = await createProject(page, headers, 'Revision checks');

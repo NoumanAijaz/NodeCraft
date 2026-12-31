@@ -11,19 +11,48 @@ import bcrypt from 'bcryptjs';
 import db from './db.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const usersFile = path.join(__dirname, 'data', 'users.json');
+const dbPath = process.env.DATABASE_PATH || path.join(__dirname, 'data', 'nodecraft.db');
+const usersFile = dbPath === ':memory:'
+  ? null
+  : path.join(path.dirname(path.resolve(dbPath)), 'users.json');
 
 const args = process.argv.slice(2);
-const createIfMissing = args.includes('--create');
-const generate = args.includes('--generate');
-const positional = args.filter((a) => !a.startsWith('--'));
+let createIfMissing = false;
+let generate = false;
+const positional = [];
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i];
+  if (arg === '--') {
+    positional.push(...args.slice(i + 1));
+    break;
+  }
+  if (arg === '--create') {
+    createIfMissing = true;
+  } else if (arg === '--generate') {
+    generate = true;
+  } else if (arg.startsWith('--')) {
+    console.error(`Unknown flag: ${arg}`);
+    console.error('Usage: node server/reset-password.mjs <username> <newPassword|--generate> [--create]');
+    db.close();
+    process.exit(1);
+  } else {
+    positional.push(arg);
+  }
+}
 const [username, passwordArg] = positional;
-if (!username || (!passwordArg && !generate)) {
+if (!username || (!passwordArg && !generate) || (passwordArg && generate)) {
   console.error('Usage: node server/reset-password.mjs <username> <newPassword|--generate> [--create]');
+  db.close();
   process.exit(1);
 }
 
 const cleanUsername = username.trim().toLowerCase();
+if (createIfMissing && (cleanUsername.length < 3 || cleanUsername.length > 20 || !/^[a-z0-9_-]+$/.test(cleanUsername))) {
+  console.error('Username must be 3-20 characters and contain only letters, numbers, underscores, and hyphens.');
+  db.close();
+  process.exit(1);
+}
+
 const user = db.sqlite.prepare('SELECT * FROM users WHERE username = ?').get(cleanUsername);
 
 const newPassword = generate
@@ -32,6 +61,13 @@ const newPassword = generate
 
 if (newPassword.length < 8) {
   console.error('Password must be at least 8 characters.');
+  db.close();
+  process.exit(1);
+}
+
+if (newPassword.length > 128) {
+  console.error('Password must be at most 128 characters.');
+  db.close();
   process.exit(1);
 }
 
@@ -51,14 +87,16 @@ if (!user && createIfMissing) {
     }`
   );
   console.error('Add --create to recreate the account.');
+  db.close();
   process.exit(1);
 } else {
   db.sqlite.prepare('UPDATE users SET password_hash = ? WHERE username = ?').run(passwordHash, cleanUsername);
   console.log(`✔ Password updated for "${cleanUsername}".`);
 }
 
-// Also update legacy users.json if present
-if (fs.existsSync(usersFile)) {
+// Also update legacy users.json if present alongside the target DB
+if (usersFile && fs.existsSync(usersFile)) {
+  const tmpFile = `${usersFile}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
   try {
     const raw = fs.readFileSync(usersFile, 'utf8').replace(/^\uFEFF/, '');
     const users = JSON.parse(raw);
@@ -74,13 +112,17 @@ if (fs.existsSync(usersFile)) {
           created_at: new Date().toISOString(),
         });
       }
-      const tmpFile = `${usersFile}.${Date.now()}-${Math.random().toString(36).slice(2)}.tmp`;
       fs.writeFileSync(tmpFile, JSON.stringify(users, null, 2), 'utf8');
       fs.renameSync(tmpFile, usersFile);
     }
-  } catch {}
+  } catch {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {}
+  }
 }
 
+db.close();
 if (generate) {
   console.log(`  New password: ${newPassword}`);
 }

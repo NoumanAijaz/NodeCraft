@@ -1,6 +1,6 @@
 import { Panel } from '@xyflow/react';
 import { Download, Code, FileText } from 'lucide-react';
-import { exportToSVG, downloadSVG } from '../../utils/svgExport';
+import { exportToSVG, downloadSVG, buildSvgExportOptions, filterDiagramForCanvas, type SvgBackgroundMode } from '../../utils/svgExport';
 import { exportNodesToPng, downloadDataUrl } from '../../utils/pngExport';
 import { useDiagramStore } from '../../store/useDiagramStore';
 import { useToast } from '../../context/ToastContext';
@@ -14,23 +14,24 @@ export function ExportButton() {
     return `${name}.${ext}`;
   };
 
-  const handleSVGExport = async () => {
+  const handleSVGExport = async (svgBackground: SvgBackgroundMode = 'transparent') => {
     try {
-      const { nodes, edges, theme, canvasColor } = useDiagramStore.getState();
-      if (nodes.length === 0) {
+      const { nodes, edges, activeCanvasId } = useDiagramStore.getState();
+      const scoped = filterDiagramForCanvas(nodes, edges, activeCanvasId);
+      if (scoped.nodes.length === 0) {
         showToast('No content to export', 'warning');
         return;
       }
-      const backgroundColor = canvasColor || (theme === 'dark' ? '#0f172a' : '#f8fafc');
-      
-      const svgContent = exportToSVG(nodes, edges, { 
-        padding: 50, 
-        includeBackground: true,
-        backgroundColor 
-      });
-      
+
+      const svgContent = exportToSVG(scoped.nodes, scoped.edges, buildSvgExportOptions(svgBackground));
+
       downloadSVG(svgContent, getExportFilename('svg'));
-      showToast('Diagram exported as SVG', 'success');
+      showToast(
+        svgBackground === 'white'
+          ? 'Diagram exported as SVG (white background)'
+          : 'Diagram exported as SVG (transparent)',
+        'success'
+      );
     } catch (error) {
       console.error('Error exporting SVG:', error);
       showToast('Failed to export SVG', 'error');
@@ -39,16 +40,16 @@ export function ExportButton() {
 
   const handlePNGExport = async () => {
     try {
-      const nodes = useDiagramStore.getState().nodes;
-      if (nodes.length === 0) {
+      const { nodes, edges, activeCanvasId, theme, canvasColor } = useDiagramStore.getState();
+      const scoped = filterDiagramForCanvas(nodes, edges, activeCanvasId);
+      if (scoped.nodes.length === 0) {
         showToast('No content to export', 'warning');
         return;
       }
 
-      const { theme, canvasColor } = useDiagramStore.getState();
       const backgroundColor = canvasColor || (theme === 'dark' ? '#0f172a' : '#f8fafc');
 
-      const result = await exportNodesToPng(nodes, { backgroundColor });
+      const result = await exportNodesToPng(scoped.nodes, { backgroundColor });
       if (!result.ok) {
         if (result.reason === 'no-viewport') {
           showToast('Canvas not ready — try again', 'warning');
@@ -83,9 +84,9 @@ export function ExportButton() {
         PNG
       </button>
       <button 
-        onClick={handleSVGExport}
+        onClick={() => handleSVGExport('transparent')}
         className="flex items-center gap-1.5 px-3 py-1.5 rounded hover:bg-gray-100 dark:hover:bg-slate-700 text-gray-700 dark:text-gray-300 text-sm font-medium transition-colors"
-        title="Export as SVG (native vector)"
+        title="Export as SVG (transparent)"
       >
         <Code size={16} />
         SVG

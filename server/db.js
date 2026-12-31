@@ -16,9 +16,16 @@ if (!fs.existsSync(projectsDir)) {
   fs.mkdirSync(projectsDir, { recursive: true });
 }
 
-const dbPath = process.env.DATABASE_PATH || path.join(dataDir, 'nodecraft.db');
-const usersFile = path.join(dataDir, 'users.json');
-const projectsFile = path.join(dataDir, 'projects.json');
+const defaultDbPath = path.join(dataDir, 'nodecraft.db');
+const dbPath = process.env.DATABASE_PATH || defaultDbPath;
+if (dbPath !== ':memory:') {
+  fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+}
+const jsonDir = process.env.DATABASE_PATH
+  ? (dbPath === ':memory:' ? null : path.dirname(path.resolve(dbPath)))
+  : dataDir;
+const usersFile = jsonDir ? path.join(jsonDir, 'users.json') : null;
+const projectsFile = jsonDir ? path.join(jsonDir, 'projects.json') : null;
 
 // Initialize SQLite database instance
 const sqlite = new DatabaseSync(dbPath);
@@ -27,6 +34,7 @@ const sqlite = new DatabaseSync(dbPath);
 sqlite.exec('PRAGMA journal_mode = WAL;');
 sqlite.exec('PRAGMA synchronous = NORMAL;');
 sqlite.exec('PRAGMA foreign_keys = ON;');
+sqlite.exec('PRAGMA busy_timeout = 5000;');
 
 // Create tables and indexes
 sqlite.exec(`
@@ -55,7 +63,7 @@ function autoMigrateFromJson() {
     const userCountRow = sqlite.prepare('SELECT count(*) AS count FROM users').get();
     const userCount = Number(userCountRow?.count || 0);
 
-    if (userCount === 0 && fs.existsSync(usersFile)) {
+    if (userCount === 0 && usersFile && fs.existsSync(usersFile)) {
       const raw = fs.readFileSync(usersFile, 'utf8').replace(/^\uFEFF/, '');
       const usersData = JSON.parse(raw);
       if (Array.isArray(usersData) && usersData.length > 0) {
@@ -77,7 +85,7 @@ function autoMigrateFromJson() {
     const projCountRow = sqlite.prepare('SELECT count(*) AS count FROM projects').get();
     const projCount = Number(projCountRow?.count || 0);
 
-    if (projCount === 0 && fs.existsSync(projectsFile)) {
+    if (projCount === 0 && projectsFile && fs.existsSync(projectsFile)) {
       const raw = fs.readFileSync(projectsFile, 'utf8').replace(/^\uFEFF/, '');
       const projectsData = JSON.parse(raw);
       if (Array.isArray(projectsData) && projectsData.length > 0) {
@@ -111,44 +119,50 @@ const db = {
 
   run(sql, params = [], callback) {
     queueMicrotask(() => {
+      let context;
       try {
         const stmt = sqlite.prepare(sql);
         const result = stmt.run(...params);
-        const context = {
+        context = {
           lastID: Number(result.lastInsertRowid),
           changes: Number(result.changes),
         };
-        if (callback) callback.call(context, null);
       } catch (err) {
         if (callback) callback(err);
         else throw err;
+        return;
       }
+      if (callback) callback.call(context, null);
     });
   },
 
   get(sql, params = [], callback) {
     queueMicrotask(() => {
+      let row;
       try {
         const stmt = sqlite.prepare(sql);
-        const row = stmt.get(...params);
-        if (callback) callback(null, row || null);
+        row = stmt.get(...params);
       } catch (err) {
         if (callback) callback(err);
         else throw err;
+        return;
       }
+      if (callback) callback(null, row || null);
     });
   },
 
   all(sql, params = [], callback) {
     queueMicrotask(() => {
+      let rows;
       try {
         const stmt = sqlite.prepare(sql);
-        const rows = stmt.all(...params);
-        if (callback) callback(null, rows || []);
+        rows = stmt.all(...params);
       } catch (err) {
         if (callback) callback(err);
         else throw err;
+        return;
       }
+      if (callback) callback(null, rows || []);
     });
   },
 

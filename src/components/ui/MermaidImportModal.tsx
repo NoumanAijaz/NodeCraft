@@ -11,6 +11,8 @@ interface MermaidImportModalProps {
 export function MermaidImportModal({ isOpen, onClose, onImport }: MermaidImportModalProps) {
   const [text, setText] = useState('');
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const result = useMemo(() => {
     if (!text.trim()) return null;
@@ -18,9 +20,25 @@ export function MermaidImportModal({ isOpen, onClose, onImport }: MermaidImportM
   }, [text]);
 
   useEffect(() => {
-    if (isOpen) {
-      requestAnimationFrame(() => textareaRef.current?.focus());
-    }
+    if (!isOpen) return;
+    requestAnimationFrame(() => textareaRef.current?.focus());
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    const stopWindowShortcuts = (e: KeyboardEvent) => {
+      e.stopPropagation();
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('keydown', stopWindowShortcuts);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('keydown', stopWindowShortcuts);
+    };
   }, [isOpen]);
 
   if (!isOpen) return null;

@@ -1,13 +1,42 @@
-import { getBezierPath, getSmoothStepPath, getStraightPath } from '@xyflow/react';
+import { getSmoothStepPath, getStraightPath } from '@xyflow/react';
 import type { Node, Edge } from '@xyflow/react';
 import type { ShapeNodeData } from '../types/diagram';
-import { colorGradients } from '../constants/colors';
-import { getSmartEdgeRouting, computeAvoidancePath } from './edgeRouting';
+import { colorGradients, getContrastingTextColor, getDefaultFillColor, sanitizeColor } from '../constants/colors';
+import {
+  computeAvoidancePath,
+  getMarkerArrowLength,
+  getSmartBezierPath,
+  getSmartEdgeRouting,
+} from './edgeRouting';
 
-interface SVGExportOptions {
+export type SvgBackgroundMode = 'transparent' | 'white';
+
+export interface SVGExportOptions {
   padding?: number;
   includeBackground?: boolean;
   backgroundColor?: string;
+}
+
+export function buildSvgExportOptions(background: SvgBackgroundMode = 'transparent'): SVGExportOptions {
+  return background === 'white'
+    ? { padding: 50, includeBackground: true, backgroundColor: '#ffffff' }
+    : { padding: 50, includeBackground: false };
+}
+
+export function filterDiagramForCanvas(
+  nodes: Node[],
+  edges: Edge[],
+  activeCanvasId: string | null
+): { nodes: Node[]; edges: Edge[] } {
+  const filteredNodes = nodes.filter((n) => {
+    const portalId = (n.data as ShapeNodeData | undefined)?.portalId;
+    return activeCanvasId ? portalId === activeCanvasId : !portalId;
+  });
+  const visibleIds = new Set(filteredNodes.map((n) => n.id));
+  const filteredEdges = edges.filter(
+    (e) => visibleIds.has(e.source) && visibleIds.has(e.target)
+  );
+  return { nodes: filteredNodes, edges: filteredEdges };
 }
 
 // ---------- helpers ----------
@@ -19,14 +48,6 @@ function escapeXml(str: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
-}
-
-function sanitizeColor(value: unknown, fallback: string): string {
-  if (typeof value !== 'string') return fallback;
-  const v = value.trim();
-  if (v === 'transparent') return v;
-  if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(v)) return v;
-  return fallback;
 }
 
 function sanitizeNumeric(value: unknown, fallback: number, min: number, max: number): number {
@@ -44,7 +65,7 @@ function sanitizeRotation(value: unknown): string {
 function sanitizeSvgPath(value: unknown): string {
   if (typeof value !== 'string') return '';
   const v = value.trim();
-  if (v.length > 5000) return '';
+  if (v.length > 250000) return '';
   if (!/^[\sMLHVCSQTAZmlhvcsqtaz0-9.,eE\-/]+$/.test(v)) return '';
   return escapeXml(v);
 }
@@ -52,13 +73,13 @@ function sanitizeSvgPath(value: unknown): string {
 function sanitizeImageUrl(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const v = value.trim();
-  if (v.length > 500000) return null;
-  if (/^https:\/\//i.test(v)) return escapeXml(v);
-  if (/^http:\/\/localhost/i.test(v)) return escapeXml(v);
+  if (/^https:\/\//i.test(v)) return v.length <= 500000 ? escapeXml(v) : null;
+  if (/^http:\/\/localhost(?::\d+)?(?:\/|$)/i.test(v)) return v.length <= 500000 ? escapeXml(v) : null;
   if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(v)) {
-    const b64 = v.split(',')[1] || '';
-    if (b64.length > 500000) return null;
-    if (b64 && !/^[A-Za-z0-9+/=\s]+$/.test(b64)) return null;
+    // Match ShapeNode.tsx's 3,000,000-char cap so valid uploads up to 2 MB (~2.8M base64 chars) export cleanly.
+    if (v.length >= 3_000_000) return null;
+    const b64 = v.slice(v.indexOf(',') + 1);
+    if (!b64.trim() || !/^[A-Za-z0-9+/=\s]+$/.test(b64)) return null;
     return escapeXml(v);
   }
   return null;
@@ -143,7 +164,7 @@ function renderShape(
   const y = p.y - offsetY;
   const w = node.measured?.width || node.width || 150;
   const h = node.measured?.height || node.height || 50;
-  const color = sanitizeColor(data.color, '#ffffff');
+  const color = sanitizeColor(data.color, getDefaultFillColor(shapeType));
   const borderColor = sanitizeColor(data.borderColor, '#94a3b8');
   const borderWidth = sanitizeNumeric(data.borderWidth, 2, 0, 20);
   const imageUrl = data.imageUrl;
@@ -239,7 +260,7 @@ function renderShape(
     }
 
     case 'text':
-      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="transparent" stroke="none" />`;
+      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${color}" stroke="none" />`;
 
     case 'sticker': {
       // Emoji sticker — render large emoji centered in an invisible box.
@@ -258,10 +279,10 @@ function renderShape(
       const stroke = sanitizeColor(data.borderColor, '#94a3b8');
       const bw = sanitizeNumeric(data.borderWidth, 4, 0, 20);
       const safeStroke = escapeXml(stroke);
-      let svg = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" ry="12" fill="none" stroke="${safeStroke}" stroke-width="${bw}" stroke-dasharray="8 4" />`;
+      let svg = `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="12" ry="12" fill="${color}" stroke="${safeStroke}" stroke-width="${bw}" stroke-dasharray="8 4" />`;
       if (title) {
         const safeTitle = escapeXml(title);
-        const titleWidth = Math.min(200, Math.min(120, safeTitle.length * 9 + 16));
+        const titleWidth = Math.max(40, Math.min(200, title.length * 9 + 16));
         svg += `<rect x="${x}" y="${y}" width="${titleWidth}" height="22" rx="6" fill="${safeStroke}" />`;
         svg += `<text x="${x + 8}" y="${y + 15}" font-family="system-ui, -apple-system, sans-serif" font-size="13" font-weight="700" fill="#ffffff">${safeTitle}</text>`;
       }
@@ -311,6 +332,9 @@ function renderShape(
       const cx = x + w / 2;
       const cy = y + h / 2;
       const r = Math.min(w, h) / 2;
+      if (color !== getDefaultFillColor('portal')) {
+        return `<circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}" stroke="#60a5fa" stroke-width="2" />`;
+      }
       const gradId = `portal-${node.id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
       return `<defs><radialGradient id="${escapeXml(gradId)}" cx="50%" cy="50%" r="50%">
           <stop offset="0%" stop-color="#3b82f6" />
@@ -324,7 +348,8 @@ function renderShape(
       // Freehand pen sketch — render the stored SVG path inside a translated box.
       const path = sanitizeSvgPath(data.svgPath);
       const colorSafe = sanitizeColor(data.color, '#3b82f6');
-      return `<g transform="translate(${x} ${y})"><path d="${path}" fill="none" stroke="${escapeXml(colorSafe)}" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" /></g>`;
+      const strokeW = sanitizeNumeric(data.borderWidth, 3, 1, 20);
+      return `<g transform="translate(${x} ${y})"><path d="${path}" fill="none" stroke="${escapeXml(colorSafe)}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round" /></g>`;
     }
 
     default: // rectangle
@@ -356,7 +381,13 @@ function renderText(
   const rawFontSize = shapeType === 'sticky' ? (data.fontSize || stickyAutoFontSize(label as string)) : (data.fontSize || 14);
   const fontSize = sanitizeNumeric(rawFontSize, 14, 6, 72);
   const align = data.align || 'center';
-  const textColor = sanitizeColor(data.textColor, '#1e293b');
+  const defaultPortal = shapeType === 'portal' && sanitizeColor(data.color, getDefaultFillColor('portal')) === getDefaultFillColor('portal');
+  const defaultTextColor = defaultPortal
+    ? '#ffffff'
+    : shapeType === 'text' && sanitizeColor(data.color, getDefaultFillColor('text')) === 'transparent'
+      ? '#1e293b'
+      : getContrastingTextColor(data.color);
+  const textColor = sanitizeColor(data.textColor, defaultTextColor);
   const bold = data.bold === true;
   const italic = data.italic === true;
   const fontFamily = data.fontFamily || 'sans';
@@ -394,7 +425,7 @@ function renderText(
   const textX = x + w / 2;
   const textY = y + h / 2;
   const textAnchor = align === 'left' ? 'start' : align === 'right' ? 'end' : 'middle';
-  const dx = align === 'left' ? 12 : align === 'right' ? -12 : 0;
+  const textAnchorX = align === 'left' ? x + 12 : align === 'right' ? x + w - 12 : textX;
 
   if (shapeType === 'image') {
     if (!label) return '';
@@ -414,7 +445,7 @@ function renderText(
   }
 
   // Skip text rendering for sticker (emoji is in renderShape), drawing, frame title (already in shape).
-  if (shapeType === 'sticker' || shapeType === 'drawing' || shapeType === 'frame' || shapeType === 'portal') return '';
+  if (shapeType === 'sticker' || shapeType === 'drawing' || shapeType === 'frame') return '';
 
   if (!label) return '';
 
@@ -427,14 +458,14 @@ function renderText(
   let tspans = '';
   lines.forEach((line, i) => {
     const safeLine = escapeXml(line.slice(0, 500));
-    tspans += `<tspan x="${textX + dx}" dy="${i === 0 ? 0 : lineSpacing}" text-anchor="${textAnchor}">${safeLine}</tspan>`;
+    tspans += `<tspan x="${textAnchorX}" dy="${i === 0 ? 0 : lineSpacing}" text-anchor="${textAnchor}">${safeLine}</tspan>`;
   });
 
   const fontWeight = bold ? '700' : '400';
   const fontStyle = italic ? 'italic' : 'normal';
 
   return `
-    <text x="${textX + dx}" y="${startY}"
+    <text x="${textAnchorX}" y="${startY}"
       dominant-baseline="middle"
       font-family="${escapeXml(fontFam)}" font-size="${fontSize}"
       fill="${escapeXml(textColor)}" font-weight="${fontWeight}" font-style="${fontStyle}">${tspans}</text>`;
@@ -447,8 +478,18 @@ export function exportToSVG(
   edges: Edge[],
   options: SVGExportOptions = {}
 ): string {
-  const { padding = 50, includeBackground = true, backgroundColor: rawBg = '#f8fafc' } = options;
-  const backgroundColor = sanitizeBackgroundColor(rawBg, '#f8fafc');
+  const { padding = 50, includeBackground, backgroundColor: rawBg } = options;
+  const trimmedBg = typeof rawBg === 'string' ? rawBg.trim() : undefined;
+  const isExplicitTransparent =
+    trimmedBg !== undefined &&
+    (trimmedBg.toLowerCase() === 'transparent' || trimmedBg.toLowerCase() === 'none');
+  const shouldRenderBackground =
+    includeBackground === false || isExplicitTransparent
+      ? false
+      : includeBackground === true || trimmedBg !== undefined;
+  const backgroundColor = isExplicitTransparent
+    ? '#ffffff'
+    : sanitizeBackgroundColor(trimmedBg ?? '#ffffff', '#ffffff');
 
   const bounds = getNodeBounds(nodes);
   // Guard against non-finite/absurd values but allow large real diagrams
@@ -518,9 +559,9 @@ export function exportToSVG(
     const safeColor = escapeXml(sanitizeColor(color, '#94a3b8'));
     const markerId = `arrow-${safeColor.replace(/[^a-zA-Z0-9]/g, '')}`;
     defs += `
-    <marker id="${escapeXml(markerId)}" viewBox="0 0 10 10" refX="10" refY="5"
-      markerWidth="8" markerHeight="8" orient="auto-start-reverse">
-      <path d="M 0 0 L 10 5 L 0 10 z" fill="${safeColor}" />
+    <marker id="${escapeXml(markerId)}" viewBox="-10 -10 20 20" refX="0" refY="0"
+      markerWidth="20" markerHeight="20" markerUnits="strokeWidth" orient="auto-start-reverse">
+      <polyline points="-5,-4 0,0 -5,4 -5,-4" fill="${safeColor}" stroke="${safeColor}" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
     </marker>`;
   }
 
@@ -533,7 +574,7 @@ export function exportToSVG(
   <defs>${defs}
   </defs>`;
 
-  if (includeBackground) {
+  if (shouldRenderBackground) {
     svg += `\n  <rect width="${svgWidth}" height="${svgHeight}" fill="${escapeXml(backgroundColor)}" />`;
   }
 
@@ -558,8 +599,20 @@ export function exportToSVG(
     // IMPORTANT: compute path in *offset* coordinate space so it matches node rendering
     const sRatio = typeof (edge.data as any)?.sourceRatio === 'number' ? (edge.data as any).sourceRatio : 0.5;
     const tRatio = typeof (edge.data as any)?.targetRatio === 'number' ? (edge.data as any).targetRatio : 0.5;
+    const markerStartLength = edge.markerStart ? getMarkerArrowLength({ width: 20 }, strokeWidth) : 0;
+    const markerEndLength = edge.markerEnd ? getMarkerArrowLength({ width: 20 }, strokeWidth) : 0;
 
-    const routing = getSmartEdgeRouting(sourceNode, targetNode, edge.sourceHandle, edge.targetHandle, nodes, sRatio, tRatio, edgeType);
+    const routing = getSmartEdgeRouting(
+      sourceNode,
+      targetNode,
+      edge.sourceHandle,
+      edge.targetHandle,
+      nodes,
+      sRatio,
+      tRatio,
+      edgeType,
+      { markerStartLength, markerEndLength }
+    );
     const sx = routing.sourceX - offsetX;
     const sy = routing.sourceY - offsetY;
     const tx = routing.targetX - offsetX;
@@ -575,13 +628,13 @@ export function exportToSVG(
         x: ((sourceNode as any).internals?.positionAbsolute?.x ?? getAbsolutePosition(sourceNode, nodes).x) - offsetX,
         y: ((sourceNode as any).internals?.positionAbsolute?.y ?? getAbsolutePosition(sourceNode, nodes).y) - offsetY,
         width: sourceNode.measured?.width ?? sourceNode.width ?? 150,
-        height: sourceNode.measured?.height ?? sourceNode.height ?? 80,
+        height: sourceNode.measured?.height ?? sourceNode.height ?? 50,
       };
       const tBox = {
         x: ((targetNode as any).internals?.positionAbsolute?.x ?? getAbsolutePosition(targetNode, nodes).x) - offsetX,
         y: ((targetNode as any).internals?.positionAbsolute?.y ?? getAbsolutePosition(targetNode, nodes).y) - offsetY,
         width: targetNode.measured?.width ?? targetNode.width ?? 150,
-        height: targetNode.measured?.height ?? targetNode.height ?? 80,
+        height: targetNode.measured?.height ?? targetNode.height ?? 50,
       };
       const shiftedAvoidance = computeAvoidancePath(
         sBox,
@@ -591,7 +644,9 @@ export function exportToSVG(
         { x: tx, y: ty },
         routing.targetHandleId,
         32,
-        cornerRadius
+        cornerRadius,
+        edgeType,
+        { markerStartLength, markerEndLength }
       );
       if (shiftedAvoidance) {
         pathD = shiftedAvoidance.path;
@@ -633,13 +688,15 @@ export function exportToSVG(
         lx = x;
         ly = y;
       } else {
-        const [p, x, y] = getBezierPath({
+        const [p, x, y] = getSmartBezierPath({
           sourceX: sx,
           sourceY: sy,
           sourcePosition: routing.sourcePos,
           targetX: tx,
           targetY: ty,
           targetPosition: routing.targetPos,
+          markerStartLength,
+          markerEndLength,
         });
         pathD = p;
         lx = x;
@@ -680,7 +737,13 @@ export function exportToSVG(
   }
 
   // ---- Draw nodes ----
-  for (const node of nodes) {
+  const getNodeZ = (n: Node) => {
+    if (typeof n.zIndex === 'number' && Number.isFinite(n.zIndex)) return n.zIndex;
+    const styleZ = (n.style as { zIndex?: unknown } | undefined)?.zIndex;
+    return typeof styleZ === 'number' && Number.isFinite(styleZ) ? styleZ : 0;
+  };
+  const orderedNodes = [...nodes].sort((a, b) => getNodeZ(a) - getNodeZ(b));
+  for (const node of orderedNodes) {
     svg += `
     <g filter="url(#drop-shadow)">`;
     svg += renderShape(node, offsetX, offsetY, nodes);
@@ -707,4 +770,11 @@ export function downloadSVG(svgContent: string, filename: string = 'diagram.svg'
   document.body.removeChild(link);
   // Revoke async — immediate revoke can abort the download in Firefox/Safari
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export async function copySvgToClipboard(svgContent: string): Promise<void> {
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+    throw new Error('Clipboard API is not available');
+  }
+  await navigator.clipboard.writeText(svgContent);
 }

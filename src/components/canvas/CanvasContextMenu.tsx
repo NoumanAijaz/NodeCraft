@@ -11,8 +11,11 @@ import {
   CheckSquare,
   Maximize,
   RotateCcw,
+  Paintbrush,
+  ClipboardPaste,
+  ArrowRightLeft,
 } from 'lucide-react';
-import { useDiagramStore } from '../../store/useDiagramStore';
+import { useDiagramStore, isPortalMatch } from '../../store/useDiagramStore';
 import { useReactFlow } from '@xyflow/react';
 
 interface CanvasContextMenuProps {
@@ -45,9 +48,16 @@ export function CanvasContextMenu({
   const onEdgesChange = useDiagramStore((s) => s.onEdgesChange);
   const clearCanvas = useDiagramStore((s) => s.clearCanvas);
   const clipboard = useDiagramStore((s) => s.clipboard);
+  const copiedStyle = useDiagramStore((s) => s.copiedStyle);
+  const copyNodeStyle = useDiagramStore((s) => s.copyNodeStyle);
+  const pasteNodeStyle = useDiagramStore((s) => s.pasteNodeStyle);
+  const reverseEdges = useDiagramStore((s) => s.reverseEdges);
   const nodes = useDiagramStore((s) => s.nodes);
+  const canvasLocked = useDiagramStore((s) => s.isLocked);
+  const presentationMode = useDiagramStore((s) => s.presentationMode);
 
   const hasClipboard = Boolean(clipboard?.nodes && clipboard.nodes.length > 0);
+  const hasCopiedStyle = Boolean(copiedStyle);
 
   // Close on outside click or Escape
   useEffect(() => {
@@ -59,6 +69,8 @@ export function CanvasContextMenu({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
         onClose();
       }
     };
@@ -72,18 +84,27 @@ export function CanvasContextMenu({
     };
   }, [onClose]);
 
+  if (presentationMode) return null;
+
   // Clamp position within viewport
-  const menuWidth = 190;
-  const menuHeight = type === 'node' ? 240 : type === 'pane' ? 180 : 80;
+  const menuWidth = 220;
+  const menuHeight = type === 'node' ? 300 : type === 'pane' ? 180 : 110;
   const clampedX = Math.max(10, Math.min(x, window.innerWidth - menuWidth - 10));
   const clampedY = Math.max(10, Math.min(y, window.innerHeight - menuHeight - 10));
+
+  const getActiveSelectedNodeIds = () => {
+    const store = useDiagramStore.getState();
+    return store.nodes
+      .filter((n) => n.selected && isPortalMatch(n, store.activeCanvasId))
+      .map((n) => n.id);
+  };
 
   return (
     <div
       ref={menuRef}
       role="menu"
       aria-label="Canvas context menu"
-      className="fixed z-[9999] bg-white/95 dark:bg-slate-800/95 backdrop-blur-md border border-gray-200 dark:border-gray-700/80 rounded-xl shadow-2xl py-1.5 w-[190px] text-xs text-gray-700 dark:text-gray-200 select-none animate-in fade-in zoom-in-95 duration-100"
+      className="fixed z-[9999] bg-white/95 dark:bg-slate-800/95 backdrop-blur-md border border-gray-200 dark:border-gray-700/80 rounded-xl shadow-2xl py-1.5 w-[220px] text-xs text-gray-700 dark:text-gray-200 select-none animate-dropdown-in"
       style={{ left: `${clampedX}px`, top: `${clampedY}px` }}
       onClick={(e) => e.stopPropagation()}
       onContextMenu={(e) => e.preventDefault()}
@@ -106,10 +127,16 @@ export function CanvasContextMenu({
 
           <button
             onClick={() => {
+              if (canvasLocked) return;
               duplicateSelectedNodes();
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
           >
             <span className="flex items-center gap-2">
               <CopyPlus size={13} className="text-gray-400 dark:text-gray-500" />
@@ -118,14 +145,56 @@ export function CanvasContextMenu({
             <kbd className="text-[10px] text-gray-400 font-mono">Ctrl+D</kbd>
           </button>
 
-          <div className="h-px bg-gray-150 dark:bg-gray-700/60 my-1" />
-
           <button
             onClick={() => {
-              bringToFront(targetId);
+              copyNodeStyle(targetId);
               onClose();
             }}
             className="w-full text-left px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 flex items-center justify-between transition-colors"
+          >
+            <span className="flex items-center gap-2">
+              <Paintbrush size={13} className="text-gray-400 dark:text-gray-500" />
+              Copy Style
+            </span>
+            <kbd className="text-[10px] text-gray-400 font-mono">Alt+Shift+C</kbd>
+          </button>
+
+          <button
+            onClick={() => {
+              if (canvasLocked || !hasCopiedStyle) return;
+              const selected = getActiveSelectedNodeIds();
+              const targetIds = selected.includes(targetId) && selected.length > 0 ? selected : [targetId];
+              pasteNodeStyle(targetIds);
+              onClose();
+            }}
+            disabled={canvasLocked || !hasCopiedStyle}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked || !hasCopiedStyle
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <ClipboardPaste size={13} className="text-gray-400 dark:text-gray-500" />
+              Paste Style
+            </span>
+            <kbd className="text-[10px] text-gray-400 font-mono">Alt+Shift+V</kbd>
+          </button>
+
+          <div className="h-px bg-gray-200 dark:bg-gray-700/60 my-1" />
+
+          <button
+            onClick={() => {
+              if (canvasLocked) return;
+              bringToFront(targetId);
+              onClose();
+            }}
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
           >
             <span className="flex items-center gap-2">
               <BringToFront size={13} className="text-gray-400 dark:text-gray-500" />
@@ -136,10 +205,16 @@ export function CanvasContextMenu({
 
           <button
             onClick={() => {
+              if (canvasLocked) return;
               sendToBack(targetId);
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
           >
             <span className="flex items-center gap-2">
               <SendToBack size={13} className="text-gray-400 dark:text-gray-500" />
@@ -150,8 +225,9 @@ export function CanvasContextMenu({
 
           <button
             onClick={() => {
+              if (canvasLocked) return;
               const store = useDiagramStore.getState();
-              const selected = store.nodes.filter((n) => n.selected).map((n) => n.id);
+              const selected = getActiveSelectedNodeIds();
               if (targetId && selected.includes(targetId) && selected.length > 1) {
                 store.updateNodesData(selected, { locked: !isLocked });
               } else {
@@ -159,7 +235,12 @@ export function CanvasContextMenu({
               }
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
           >
             <span className="flex items-center gap-2">
               {isLocked ? (
@@ -171,13 +252,14 @@ export function CanvasContextMenu({
             </span>
           </button>
 
-          <div className="h-px bg-gray-150 dark:bg-gray-700/60 my-1" />
+          <div className="h-px bg-gray-200 dark:bg-gray-700/60 my-1" />
 
           <button
             onClick={() => {
+              if (canvasLocked) return;
               if (targetId) {
                 const store = useDiagramStore.getState();
-                const selected = store.nodes.filter((n) => n.selected).map((n) => n.id);
+                const selected = getActiveSelectedNodeIds();
                 if (selected.includes(targetId) && selected.length > 1) {
                   store.deleteNodes(selected);
                 } else {
@@ -186,7 +268,10 @@ export function CanvasContextMenu({
               }
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors ${
+              canvasLocked ? 'opacity-40 cursor-not-allowed' : 'hover:bg-red-50 dark:hover:bg-red-950/40'
+            }`}
           >
             <span className="flex items-center gap-2">
               <Trash2 size={13} />
@@ -198,33 +283,60 @@ export function CanvasContextMenu({
       )}
 
       {type === 'edge' && targetId && (
-        <button
-          onClick={() => {
-            onEdgesChange([{ id: targetId, type: 'remove' }]);
-            onClose();
-          }}
-          className="w-full text-left px-3 py-1.5 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors"
-        >
-          <span className="flex items-center gap-2">
-            <Trash2 size={13} />
-            Delete Connection
-          </span>
-          <kbd className="text-[10px] text-red-400 font-mono">Del</kbd>
-        </button>
+        <>
+          <button
+            onClick={() => {
+              if (canvasLocked) return;
+              reverseEdges([targetId]);
+              onClose();
+            }}
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <ArrowRightLeft size={13} className="text-gray-400 dark:text-gray-500" />
+              Reverse Direction
+            </span>
+          </button>
+
+          <div className="h-px bg-gray-200 dark:bg-gray-700/60 my-1" />
+
+          <button
+            onClick={() => {
+              if (canvasLocked) return;
+              onEdgesChange([{ id: targetId, type: 'remove' }]);
+              onClose();
+            }}
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors ${
+              canvasLocked ? 'opacity-40 cursor-not-allowed' : 'hover:bg-red-50 dark:hover:bg-red-950/40'
+            }`}
+          >
+            <span className="flex items-center gap-2">
+              <Trash2 size={13} />
+              Delete Connection
+            </span>
+            <kbd className="text-[10px] text-red-400 font-mono">Del</kbd>
+          </button>
+        </>
       )}
 
       {type === 'pane' && (
         <>
           <button
             onClick={() => {
-              if (hasClipboard) {
+              if (hasClipboard && !canvasLocked) {
                 pasteSelection();
                 onClose();
               }
             }}
-            disabled={!hasClipboard}
+            disabled={!hasClipboard || canvasLocked}
             className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
-              hasClipboard
+              hasClipboard && !canvasLocked
                 ? 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 cursor-pointer'
                 : 'opacity-40 cursor-not-allowed'
             }`}
@@ -238,23 +350,24 @@ export function CanvasContextMenu({
 
           <button
             onClick={() => {
+              if (canvasLocked) return;
               // Mirror the Ctrl+A handler in Canvas.tsx: only nodes on the active
               // canvas are selectable, otherwise Delete wipes every other canvas.
               const activeCanvasId = useDiagramStore.getState().activeCanvasId;
               const visibleIds = new Set(
-                nodes
-                  .filter((n) => {
-                    const portalId = (n.data as { portalId?: string }).portalId;
-                    return activeCanvasId ? portalId === activeCanvasId : !portalId;
-                  })
-                  .map((n) => n.id)
+                nodes.filter((n) => isPortalMatch(n, activeCanvasId)).map((n) => n.id)
               );
               onNodesChange(
                 nodes.map((n) => ({ id: n.id, type: 'select', selected: visibleIds.has(n.id) }))
               );
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 flex items-center justify-between transition-colors ${
+              canvasLocked
+                ? 'opacity-40 cursor-not-allowed'
+                : 'hover:bg-blue-50 dark:hover:bg-slate-700/70 hover:text-blue-600 dark:hover:text-blue-400'
+            }`}
           >
             <span className="flex items-center gap-2">
               <CheckSquare size={13} className="text-gray-400 dark:text-gray-500" />
@@ -277,14 +390,20 @@ export function CanvasContextMenu({
             <kbd className="text-[10px] text-gray-400 font-mono">Shift+1</kbd>
           </button>
 
-          <div className="h-px bg-gray-150 dark:bg-gray-700/60 my-1" />
+          <div className="h-px bg-gray-200 dark:bg-gray-700/60 my-1" />
 
           <button
             onClick={() => {
-              clearCanvas();
+              if (canvasLocked) return;
+              if (window.confirm('Clear all elements on the canvas? You can undo this with Ctrl+Z.')) {
+                clearCanvas();
+              }
               onClose();
             }}
-            className="w-full text-left px-3 py-1.5 hover:bg-red-50 dark:hover:bg-red-950/40 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors"
+            disabled={canvasLocked}
+            className={`w-full text-left px-3 py-1.5 text-red-600 dark:text-red-400 flex items-center justify-between transition-colors ${
+              canvasLocked ? 'opacity-40 cursor-not-allowed' : 'hover:bg-red-50 dark:hover:bg-red-950/40'
+            }`}
           >
             <span className="flex items-center gap-2">
               <RotateCcw size={13} />

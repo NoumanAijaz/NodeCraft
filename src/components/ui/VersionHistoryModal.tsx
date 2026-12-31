@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { X, History, RotateCcw, Trash2, Camera, Loader2 } from 'lucide-react';
 import { api } from '../../utils/api';
 
@@ -42,75 +42,126 @@ export function VersionHistoryModal({ isOpen, projectId, onClose, onRestored, ge
   const [busySeq, setBusySeq] = useState<number | null>(null);
   const [snapshotLabel, setSnapshotLabel] = useState('');
   const [snapshotting, setSnapshotting] = useState(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const snapshottingRef = useRef(false);
+  const busyRef = useRef(false);
+  const refreshSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      refreshSeqRef.current += 1;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!projectId) return;
+    const reqSeq = ++refreshSeqRef.current;
     setLoading(true);
     try {
       const res = await api.get<{ versions: VersionEntry[] }>(`/projects/${projectId}/versions`);
+      if (reqSeq !== refreshSeqRef.current) return;
       setVersions(res.versions || []);
     } catch (err: any) {
+      if (reqSeq !== refreshSeqRef.current) return;
       showToast(err?.message || 'Failed to load versions', 'error');
     } finally {
-      setLoading(false);
+      if (reqSeq === refreshSeqRef.current) setLoading(false);
     }
   }, [projectId, showToast]);
 
   useEffect(() => {
     if (isOpen && projectId) void refresh();
     if (!isOpen) {
+      refreshSeqRef.current += 1;
+      setLoading(false);
       setVersions([]);
       setSnapshotLabel('');
     }
   }, [isOpen, projectId, refresh]);
 
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseRef.current();
+      }
+    };
+    const stopWindowShortcuts = (e: KeyboardEvent) => {
+      e.stopPropagation();
+    };
+    window.addEventListener('keydown', onKey, true);
+    document.addEventListener('keydown', stopWindowShortcuts);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('keydown', stopWindowShortcuts);
+    };
+  }, [isOpen]);
+
   const handleSnapshot = async () => {
-    if (!projectId) return;
+    if (!projectId || snapshottingRef.current) return;
+    snapshottingRef.current = true;
     setSnapshotting(true);
     try {
       await api.post(`/projects/${projectId}/versions`, { label: snapshotLabel.trim() });
+      if (!mountedRef.current) return;
       setSnapshotLabel('');
       showToast('Version snapshot saved', 'success');
       await refresh();
     } catch (err: any) {
+      if (!mountedRef.current) return;
       showToast(err?.message || 'Failed to save version', 'error');
     } finally {
-      setSnapshotting(false);
+      snapshottingRef.current = false;
+      if (mountedRef.current) setSnapshotting(false);
     }
   };
 
   const handleRestore = async (v: VersionEntry) => {
     const revision = getRevision();
-    if (!projectId || !revision) return;
+    if (!projectId || !revision || busyRef.current) return;
     if (!window.confirm(`Restore version #${v.seq} from ${formatWhen(v.createdAt)}? Current canvas will be replaced.`)) return;
+    busyRef.current = true;
     setBusySeq(v.seq);
     try {
       const res = await api.post<{ name: string; data: any; revision: string }>(
         `/projects/${projectId}/versions/${v.seq}/restore`,
         { revision }
       );
+      if (!mountedRef.current) return;
       onRestored(res.data, res.name, res.revision);
       showToast(`Restored version #${v.seq}`, 'success');
       onClose();
     } catch (err: any) {
+      if (!mountedRef.current) return;
       showToast(err?.message || 'Restore failed', 'error');
     } finally {
-      setBusySeq(null);
+      busyRef.current = false;
+      if (mountedRef.current) setBusySeq(null);
     }
   };
 
   const handleDelete = async (v: VersionEntry) => {
-    if (!projectId) return;
+    if (!projectId || busyRef.current) return;
     if (!window.confirm(`Permanently delete version #${v.seq}?`)) return;
+    busyRef.current = true;
     setBusySeq(v.seq);
     try {
       await api.delete(`/projects/${projectId}/versions/${v.seq}`);
+      if (!mountedRef.current) return;
       setVersions(prev => prev.filter(x => x.seq !== v.seq));
       showToast('Version deleted', 'success');
     } catch (err: any) {
+      if (!mountedRef.current) return;
       showToast(err?.message || 'Delete failed', 'error');
     } finally {
-      setBusySeq(null);
+      busyRef.current = false;
+      if (mountedRef.current) setBusySeq(null);
     }
   };
 
@@ -145,7 +196,12 @@ export function VersionHistoryModal({ isOpen, projectId, onClose, onRestored, ge
           <input
             value={snapshotLabel}
             onChange={(e) => setSnapshotLabel(e.target.value)}
-            onKeyDown={(e) => e.key === 'Enter' && handleSnapshot()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !snapshottingRef.current) {
+                e.preventDefault();
+                void handleSnapshot();
+              }
+            }}
             placeholder="Optional label (e.g. 'before restructure')"
             maxLength={100}
             className="flex-1 text-xs bg-gray-50 dark:bg-slate-900 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2 outline-none focus:ring-2 focus:ring-blue-500/30 focus:border-blue-400 text-gray-800 dark:text-gray-100"

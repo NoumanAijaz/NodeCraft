@@ -1,6 +1,7 @@
 import { toPng } from 'html-to-image';
 import { getNodesBounds, getViewportForBounds } from '@xyflow/react';
 import type { Node } from '@xyflow/react';
+import { getAbsolutePosition } from '../store/useDiagramStore';
 
 export interface PngExportSuccess {
   ok: true;
@@ -32,7 +33,12 @@ export async function exportNodesToPng(
   const minPixelRatio = options.minPixelRatio ?? 0.5;
   const maxPixelRatio = options.maxPixelRatio ?? Math.max(2, window.devicePixelRatio || 1);
 
-  const nodesBounds = getNodesBounds(nodes);
+  // Store nodes have relative positions for grouped children; resolve to world
+  // coordinates because React Flow's standalone getNodesBounds ignores parentId.
+  const absNodes = nodes.map((n) =>
+    n.parentId ? { ...n, position: getAbsolutePosition(n, nodes) } : n
+  );
+  const nodesBounds = getNodesBounds(absNodes);
   const cssWidth = nodesBounds.width + 100;
   const cssHeight = nodesBounds.height + 100;
 
@@ -49,7 +55,7 @@ export async function exportNodesToPng(
     cssWidth,
     cssHeight,
     0.5,
-    2,
+    1,
     0
   );
 
@@ -105,4 +111,25 @@ export function downloadDataUrl(dataUrl: string, filename: string): void {
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
+}
+
+/** Copy a PNG data URL onto the system clipboard as `image/png`. */
+export async function copyPngToClipboard(dataUrl: string): Promise<void> {
+  if (
+    typeof navigator === 'undefined' ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === 'undefined'
+  ) {
+    throw new Error('Image clipboard API is not available');
+  }
+  const response = await fetch(dataUrl);
+  if (response.ok === false) {
+    throw new Error(`Failed to convert PNG data URL (status ${response.status})`);
+  }
+  const blob = await response.blob();
+  const pngBlob =
+    blob instanceof Blob && blob.type !== 'image/png'
+      ? new Blob([blob], { type: 'image/png' })
+      : blob;
+  await navigator.clipboard.write([new ClipboardItem({ 'image/png': pngBlob })]);
 }

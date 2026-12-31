@@ -5,12 +5,14 @@ import fs from 'fs';
 import { fileURLToPath } from 'url';
 import authRoutes from './auth.js';
 import projectRoutes from './projects.js';
+import db from './db.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
 const PORT = process.env.PORT || 3001;
+const launchedLocally = process.env.NODECRAFT_LAUNCHER === '1';
 
 // Don't advertise the framework
 app.disable('x-powered-by');
@@ -104,7 +106,7 @@ const authLimiter = createRateLimiter({
   // Key by IP + username: one shared IP (NAT/office) can't lock out every
   // user behind it, and rotating IPs can't dodge per-username brute-force
   // limits. (req.body is populated — express.json() runs before this.)
-  keyFn: (req) => String(req.body?.username || '').trim().toLowerCase(),
+  keyFn: (req) => (typeof req.body?.username === 'string' ? req.body.username.trim().toLowerCase() : ''),
 });
 
 app.use(express.json({ limit: '5mb' }));
@@ -165,18 +167,30 @@ app.use((err, req, res, next) => {
   });
 });
 
-const server = app.listen(PORT, () => {
-  console.log(`🚀 NodeCraft Server running on http://localhost:${PORT}`);
+const server = app.listen(PORT, launchedLocally ? '127.0.0.1' : undefined, (err) => {
+  if (err) {
+    console.error(err.message);
+    process.exit(1);
+  }
+  const host = launchedLocally ? '127.0.0.1' : 'localhost';
+  const addr = server.address();
+  const actualPort = typeof addr === 'object' && addr ? addr.port : PORT;
+  console.log(`🚀 NodeCraft Server running on http://${host}:${actualPort}`);
 });
 
+let shuttingDown = false;
 function handleShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
   console.log(`\nReceived ${signal}. Shutting down gracefully...`);
   server.close(() => {
+    db.close();
     console.log('HTTP server closed.');
     process.exit(0);
   });
   // Force shutdown after timeout if pending connections hang
   setTimeout(() => {
+    db.close();
     console.error('Forcing shutdown after timeout.');
     process.exit(1);
   }, 5000).unref();
@@ -184,6 +198,12 @@ function handleShutdown(signal) {
 
 process.on('SIGINT', () => handleShutdown('SIGINT'));
 process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+
+if (launchedLocally) {
+  // The launcher owns the other end of this pipe. EOF also covers launcher crashes.
+  process.stdin.once('end', () => handleShutdown('launcher stop'));
+  process.stdin.resume();
+}
 
 export default app;
 

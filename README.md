@@ -67,9 +67,13 @@ pnpm install
 pnpm dev
 ```
 
-> **Windows users**: You can also double-click `start_server.bat` to launch the server automatically.
-
 Open **`http://localhost:5173/`** in your browser to start crafting.
+
+### Windows launcher
+
+Run `pnpm build` to build the web app and `.\launcher\build.ps1` to generate **NodeCraft Launcher.exe** in the project folder. Double-click the EXE to start the local server. Use **Open NodeCraft** to open the editor and **Stop** or close the launcher to shut down the server. Click **Start** to start it again.
+
+Keep the EXE in the project folder with the installed dependencies and `dist`. The launcher uses Node.js 24 and opens `http://127.0.0.1:3001/` by default. Run `pnpm build` again after changing the frontend. For live development with Vite, double-click `start_server.bat`.
 
 ---
 

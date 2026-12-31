@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 
 interface ShortcutItem {
@@ -23,15 +23,33 @@ export function ShortcutsModal({ isOpen, onClose }: ShortcutsModalProps) {
 
   const shortcuts: Shortcut[] = [
     {
+      category: 'Tools',
+      items: [
+        { key: 'tool-select', description: 'Select tool', shortcut: 'V' },
+        { key: 'tool-pan', description: 'Pan / Hand tool', shortcut: 'H' },
+        { key: 'tool-pen', description: 'Pen / Draw tool', shortcut: 'B' },
+        { key: 'tool-eraser', description: 'Eraser tool', shortcut: 'E' },
+        { key: 'tool-laser', description: 'Laser pointer tool', shortcut: 'L' },
+        { key: 'quick-sticky', description: 'Spawn a sticky note at center', shortcut: 'N' },
+      ],
+    },
+    {
       category: 'Node Operations',
       items: [
-        { key: 'quick-sticky', description: 'Spawn a sticky note at center', shortcut: 'N' },
-        { key: 'edit', description: 'Edit node text', shortcut: 'Double-click node' },
-        { key: 'delete', description: 'Remove selected node', shortcut: 'Delete / Backspace' },
-        { key: 'select-all', description: 'Select all nodes', shortcut: `${modKey} + A` },
+        { key: 'edit', description: 'Edit / rename node label', shortcut: 'F2 / Double-click' },
+        { key: 'nudge', description: 'Nudge selected node(s) by 1px', shortcut: 'Arrow' },
+        { key: 'nudge-grid', description: 'Nudge selected node(s) by grid size', shortcut: 'Shift + Arrow' },
+        { key: 'delete', description: 'Remove selected element(s)', shortcut: 'Delete / Backspace' },
+        { key: 'select-all', description: 'Select all elements', shortcut: `${modKey} + A` },
         { key: 'copy', description: 'Copy selected node(s)', shortcut: `${modKey} + C` },
         { key: 'paste', description: 'Paste copied selection or clipboard image', shortcut: `${modKey} + V` },
         { key: 'duplicate', description: 'Duplicate selection', shortcut: `${modKey} + D` },
+        { key: 'copy-style', description: 'Copy node style', shortcut: 'Alt + Shift + C' },
+        { key: 'paste-style', description: 'Paste node style', shortcut: 'Alt + Shift + V' },
+        { key: 'group', description: 'Group selected nodes', shortcut: `${modKey} + G` },
+        { key: 'ungroup', description: 'Ungroup selected group', shortcut: `${modKey} + Shift + G` },
+        { key: 'bring-front', description: 'Bring to front', shortcut: `${modKey} + ]` },
+        { key: 'send-back', description: 'Send to back', shortcut: `${modKey} + [` },
         { key: 'deselect-all', description: 'Deselect all', shortcut: 'Esc' },
       ],
     },
@@ -43,19 +61,25 @@ export function ShortcutsModal({ isOpen, onClose }: ShortcutsModalProps) {
       ],
     },
     {
-      category: 'Undo / Redo',
+      category: 'Undo / Redo & File',
       items: [
         { key: 'undo', description: 'Undo last action', shortcut: `${modKey} + Z` },
-        { key: 'redo', description: 'Redo last action', shortcut: isMac ? `⇧ + ⌘ + Z` : `Ctrl + Y` },
+        { key: 'redo', description: 'Redo last action', shortcut: `${modKey} + Shift + Z / ${modKey} + Y` },
+        { key: 'save', description: 'Save project', shortcut: `${modKey} + S` },
+        { key: 'save-as', description: 'Save project as...', shortcut: `${modKey} + Shift + S` },
+        { key: 'open', description: 'Open project file', shortcut: `${modKey} + O` },
+        { key: 'new', description: 'Create new diagram', shortcut: `${modKey} + N` },
       ],
     },
     {
-      category: 'Canvas',
+      category: 'Canvas & Navigation',
       items: [
         { key: 'lasso', description: 'Lasso select multiple items', shortcut: 'Shift + Drag' },
         { key: 'pan', description: 'Pan canvas (when in Select mode)', shortcut: 'Space + Drag' },
+        { key: 'fit-view', description: 'Fit all nodes in view', shortcut: 'F / Shift + 1' },
+        { key: 'zoom-selection', description: 'Zoom to selection', shortcut: 'Shift + 2' },
+        { key: 'zoom-reset', description: 'Reset zoom to 100%', shortcut: `${modKey} + 0` },
         { key: 'present', description: 'Toggle presentation mode', shortcut: 'P' },
-        { key: 'fit-view', description: 'Fit all nodes in view', shortcut: 'F' },
         { key: 'toggle-grid', description: 'Toggle snap to grid', shortcut: 'G' },
         { key: 'help', description: 'Open this shortcuts menu', shortcut: '?' },
         { key: 'palette', description: 'Open command palette (search & run anything)', shortcut: `${modKey} + K` },
@@ -63,19 +87,29 @@ export function ShortcutsModal({ isOpen, onClose }: ShortcutsModalProps) {
     },
   ];
 
-  // Self-contained Escape handler so the modal closes even if Canvas is unmounted.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // Self-contained Escape handler & modal shortcut isolation from Canvas/TopNav window listeners.
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
+    const stopWindowShortcuts = (e: KeyboardEvent) => {
+      e.stopPropagation();
+    };
     window.addEventListener('keydown', onKey, true); // capture so we beat Canvas's listener
-    return () => window.removeEventListener('keydown', onKey, true);
-  }, [isOpen, onClose]);
+    document.addEventListener('keydown', stopWindowShortcuts);
+    return () => {
+      window.removeEventListener('keydown', onKey, true);
+      document.removeEventListener('keydown', stopWindowShortcuts);
+    };
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -85,7 +119,7 @@ export function ShortcutsModal({ isOpen, onClose }: ShortcutsModalProps) {
       onClick={onClose}
     >
       <div 
-        className="bg-white dark:bg-gray-800 rounded-lucid-lg shadow-lucid-xl w-full max-w-2xl max-h-[80vh] overflow-hidden animate-scale-in"
+        className="bg-white dark:bg-gray-800 rounded-lucid-lg shadow-lucid-xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden animate-scale-in"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -101,7 +135,7 @@ export function ShortcutsModal({ isOpen, onClose }: ShortcutsModalProps) {
         </div>
 
         {/* Content */}
-        <div className="overflow-y-auto max-h-[calc(80vh-80px)] p-5">
+        <div className="flex-1 min-h-0 overflow-y-auto p-5">
           {shortcuts.map((section) => (
             <div key={section.category} className="mb-6 last:mb-0">
               <h3 className="text-sm font-semibold text-gray-500 dark:text-gray-400 uppercase tracking-wider mb-3">

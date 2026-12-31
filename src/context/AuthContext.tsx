@@ -12,6 +12,24 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+function clearSessionDiagramState() {
+  try {
+    useDiagramStore.getState().clearCanvas();
+    useDiagramStore.setState({
+      clipboard: null,
+      copiedStyle: null,
+      recentColors: [],
+      canvasColor: null,
+      projectId: null,
+      projectName: null,
+      fileHandle: null,
+      fileName: null,
+    });
+    localStorage.removeItem('nodecraft-storage');
+    useDiagramStore.temporal.getState().clear();
+  } catch {}
+}
+
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [token, setToken] = useState<string | null>(() => {
     try {
@@ -36,6 +54,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   useEffect(() => {
     // Handle corrupted storage that was deferred from initializer
+    let corrupted = false;
     const saved = localStorage.getItem('nodecraft_user');
     if (saved) {
       try {
@@ -47,7 +66,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         setToken(null);
         setUser(null);
         setLoading(false);
-        return;
+        corrupted = true;
       }
     }
 
@@ -74,11 +93,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         console.error('Failed to restore session:', err);
         localStorage.removeItem('nodecraft_token');
         localStorage.removeItem('nodecraft_user');
-        try {
-          useDiagramStore.getState().clearCanvas();
-          localStorage.removeItem('nodecraft-storage');
-          useDiagramStore.temporal.getState().clear();
-        } catch {}
+        clearSessionDiagramState();
         setToken(null);
         setUser(null);
       } finally {
@@ -86,18 +101,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     };
 
-    checkAuth();
+    if (!corrupted) {
+      checkAuth();
+    }
 
     const handleUnauthorized = () => {
       if (cancelled) return;
       setToken(null);
       setUser(null);
       // Prevent cross-user diagram leak
-      try {
-        useDiagramStore.getState().clearCanvas();
-        localStorage.removeItem('nodecraft-storage');
-        useDiagramStore.temporal.getState().clear();
-      } catch {}
+      clearSessionDiagramState();
     };
 
     window.addEventListener('auth-unauthorized', handleUnauthorized);
@@ -117,11 +130,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const logout = () => {
     localStorage.removeItem('nodecraft_token');
     localStorage.removeItem('nodecraft_user');
-    try {
-      useDiagramStore.getState().clearCanvas();
-      localStorage.removeItem('nodecraft-storage');
-      useDiagramStore.temporal.getState().clear();
-    } catch {}
+    clearSessionDiagramState();
     setToken(null);
     setUser(null);
   };

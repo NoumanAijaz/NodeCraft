@@ -14,19 +14,48 @@ function projectRevision(name, content) {
 
 function isStaleRevision(expected, name, filePath) {
   if (expected === undefined) return false;
-  return typeof expected !== 'string' || !fs.existsSync(filePath) ||
-    expected !== projectRevision(name, fs.readFileSync(filePath, 'utf8'));
+  if (typeof expected !== 'string' || !fs.existsSync(filePath)) return true;
+  let currentContent;
+  try {
+    currentContent = fs.readFileSync(filePath, 'utf8');
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return true;
+    throw err;
+  }
+  return expected !== projectRevision(name, currentContent);
 }
 
 const revisionConflict = 'The cloud project changed. Save As to keep a local copy, then reload the project.';
 
 const sanitizePath = (str) => String(str || '').toLowerCase().replace(/[^a-z0-9_-]/g, '');
 
+const sleepSync = (ms) => {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+};
+
 // Atomic file write: write to temp file then rename (crash-safe, avoids corruption)
 function atomicWriteFileSync(filePath, content) {
   const tmpPath = `${filePath}.${uuidv4()}.tmp`;
-  fs.writeFileSync(tmpPath, content, 'utf8');
-  fs.renameSync(tmpPath, filePath);
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    // On Windows, Defender/Indexer can briefly lock a newly created target file.
+    const delays = [10, 20, 40, 80, 150];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        fs.renameSync(tmpPath, filePath);
+        return;
+      } catch (err) {
+        const retryable = err && (err.code === 'EPERM' || err.code === 'EBUSY' || err.code === 'EACCES');
+        if (!retryable || attempt >= delays.length) throw err;
+        sleepSync(delays[attempt]);
+      }
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 
 // Helper to get user project file path
@@ -52,7 +81,7 @@ function validateDiagramData(data) {
   for (const n of data.nodes) {
     if (!n || typeof n !== 'object') return 'Invalid node';
     if (typeof n.id !== 'string' || n.id.length < 1 || n.id.length > 100) return 'Invalid node id';
-    if (n.position && (typeof n.position.x !== 'number' || typeof n.position.y !== 'number' || !Number.isFinite(n.position.x) || !Number.isFinite(n.position.y))) return 'Invalid node position';
+    if (n.position !== undefined && (!n.position || typeof n.position !== 'object' || typeof n.position.x !== 'number' || typeof n.position.y !== 'number' || !Number.isFinite(n.position.x) || !Number.isFinite(n.position.y))) return 'Invalid node position';
     if (n.data && typeof n.data.label !== 'undefined' && typeof n.data.label !== 'string') return 'Invalid label';
     if (n.data && typeof n.data.label === 'string' && n.data.label.length > 5000) return 'Label too long';
   }
@@ -173,12 +202,8 @@ router.post('/', authenticateToken, (req, res) => {
   // Write file to disk
   let createdFilePath = null;
   try {
-    const userFolder = path.join(projectsDir, sanitizePath(username));
-    if (!fs.existsSync(userFolder)) {
-      fs.mkdirSync(userFolder, { recursive: true });
-    }
-
     const filePath = getProjectPath(username, projectId);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
     createdFilePath = filePath;
     atomicWriteFileSync(filePath, JSON.stringify(projectFileEnvelope, null, 2));
   } catch (fsErr) {
@@ -210,6 +235,115 @@ router.post('/', authenticateToken, (req, res) => {
   );
 });
 
+// POST /api/projects/:id/duplicate — Clone an existing project into a new project
+router.post('/:id/duplicate', authenticateToken, (req, res) => {
+  const { userId, username } = req.user;
+  const sourceId = req.params.id;
+
+  db.get(
+    `SELECT * FROM projects WHERE id = ? AND user_id = ?`,
+    [sourceId, userId],
+    (err, project) => {
+      if (err) {
+        return res.status(500).json({ error: 'Failed to look up project' });
+      }
+      if (!project) {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+
+      let sourcePath;
+      try {
+        sourcePath = getProjectPath(username, sourceId);
+      } catch {
+        return res.status(404).json({ error: 'Project not found' });
+      }
+
+      if (!fs.existsSync(sourcePath)) {
+        return res.status(404).json({ error: 'Project file missing on server' });
+      }
+
+      let rawSource;
+      try {
+        rawSource = fs.readFileSync(sourcePath, 'utf8');
+      } catch (readErr) {
+        if (readErr && readErr.code === 'ENOENT') {
+          return res.status(404).json({ error: 'Project file missing on server' });
+        }
+        console.error('Duplicate file read error:', readErr);
+        return res.status(500).json({ error: 'Failed to read project file on server' });
+      }
+
+      let parsed;
+      try {
+        parsed = JSON.parse(rawSource);
+      } catch {
+        return res.status(422).json({ error: 'Project file is corrupt: Invalid JSON' });
+      }
+
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return res.status(422).json({ error: 'Project file is corrupt: Invalid project format' });
+      }
+
+      const sourceData = parsed.data !== undefined ? parsed.data : parsed;
+      const validationError = validateDiagramData(sourceData);
+      if (validationError) {
+        return res.status(422).json({ error: `Project file is corrupt: ${validationError}` });
+      }
+
+      const newProjectId = uuidv4();
+      const sourceName =
+        typeof project.name === 'string' && project.name.trim()
+          ? project.name.trim()
+          : (typeof parsed.meta?.name === 'string' && parsed.meta.name.trim() ? parsed.meta.name.trim() : 'Untitled Diagram');
+      const copyName = `${sourceName} (Copy)`.trim().substring(0, 100);
+      const now = new Date().toISOString();
+
+      const duplicatedEnvelope = {
+        meta: {
+          id: newProjectId,
+          name: copyName,
+          owner: username,
+          createdAt: now,
+          updatedAt: now
+        },
+        data: sourceData
+      };
+
+      let createdFilePath = null;
+      try {
+        const destPath = getProjectPath(username, newProjectId);
+        fs.mkdirSync(path.dirname(destPath), { recursive: true });
+        createdFilePath = destPath;
+        atomicWriteFileSync(destPath, JSON.stringify(duplicatedEnvelope, null, 2));
+      } catch (fsErr) {
+        console.error('Duplicate file write error:', fsErr);
+        return res.status(500).json({ error: 'Failed to duplicate project file on server' });
+      }
+
+      db.run(
+        `INSERT INTO projects (id, user_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+        [newProjectId, userId, copyName, now, now],
+        function (dbErr) {
+          if (dbErr) {
+            if (createdFilePath) {
+              try { fs.unlinkSync(createdFilePath); } catch {}
+            }
+            return res.status(500).json({ error: 'Failed to create duplicated project record' });
+          }
+          res.status(201).json({
+            project: {
+              id: newProjectId,
+              name: copyName,
+              created_at: now,
+              updated_at: now
+            }
+          });
+        }
+      );
+    }
+  );
+});
+
 // GET /api/projects/:id — Get full project content
 router.get('/:id', authenticateToken, (req, res) => {
   const { userId, username } = req.user;
@@ -223,12 +357,12 @@ router.get('/:id', authenticateToken, (req, res) => {
         return res.status(404).json({ error: 'Project not found' });
       }
 
-      const filePath = getProjectPath(username, projectId);
-      if (!fs.existsSync(filePath)) {
-        return res.status(404).json({ error: 'Project file missing on server' });
-      }
-
       try {
+        const filePath = getProjectPath(username, projectId);
+        if (!fs.existsSync(filePath)) {
+          return res.status(404).json({ error: 'Project file missing on server' });
+        }
+
         const fileContent = fs.readFileSync(filePath, 'utf8');
         const parsed = JSON.parse(fileContent);
         res.set('Cache-Control', 'private, no-store');
@@ -282,9 +416,10 @@ router.put('/:id', authenticateToken, (req, res) => {
         data: data
       };
 
-      const filePath = getProjectPath(username, projectId);
-      const content = JSON.stringify(projectFileEnvelope, null, 2);
+      let content;
       try {
+        const filePath = getProjectPath(username, projectId);
+        content = JSON.stringify(projectFileEnvelope, null, 2);
         if (isStaleRevision(revision, project.name, filePath)) {
           return res.status(409).json({ error: revisionConflict });
         }
@@ -301,6 +436,9 @@ router.put('/:id', authenticateToken, (req, res) => {
         function (dbErr) {
           if (dbErr) {
             return res.status(500).json({ error: 'Failed to update project timestamp' });
+          }
+          if (this.changes === 0) {
+            return res.status(404).json({ error: 'Project not found or unauthorized' });
           }
           res.json({
             message: 'Project saved successfully',
@@ -363,12 +501,12 @@ router.post('/:id/versions', authenticateToken, (req, res) => {
     (err, project) => {
       if (err || !project) return res.status(404).json({ error: 'Project not found' });
 
-      const mainFile = getProjectPath(username, projectId);
-      if (!fs.existsSync(mainFile)) {
-        return res.status(404).json({ error: 'Project file missing on server' });
-      }
-
       try {
+        const mainFile = getProjectPath(username, projectId);
+        if (!fs.existsSync(mainFile)) {
+          return res.status(404).json({ error: 'Project file missing on server' });
+        }
+
         const versionsDir = getVersionsDir(username, projectId);
         if (!fs.existsSync(versionsDir)) fs.mkdirSync(versionsDir, { recursive: true });
 
@@ -384,6 +522,7 @@ router.post('/:id/versions', authenticateToken, (req, res) => {
         // Prune oldest beyond cap
         while (index.length > MAX_VERSIONS_PER_PROJECT) {
           const oldest = index.shift();
+          if (!Number.isInteger(oldest?.seq)) continue;
           const oldFile = path.join(versionsDir, `v${oldest.seq}.ncraft`);
           try {
             if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile);
@@ -414,9 +553,14 @@ router.get('/:id/versions', authenticateToken, (req, res) => {
       if (err || !project) return res.status(404).json({ error: 'Project not found' });
       try {
         const versionsDir = getVersionsDir(username, projectId);
+        const seqValue = (v) => (Number.isInteger(v?.seq) ? v.seq : -Infinity);
         const index = readVersionIndex(versionsDir)
           .slice()
-          .sort((a, b) => b.seq - a.seq);
+          .sort((a, b) => {
+            const sa = seqValue(a);
+            const sb = seqValue(b);
+            return sa === sb ? 0 : (sb > sa ? 1 : -1);
+          });
         res.json({ versions: index });
       } catch {
         res.status(500).json({ error: 'Failed to list versions' });
@@ -477,9 +621,24 @@ router.post('/:id/versions/:seq/restore', authenticateToken, (req, res) => {
         const versionFile = path.join(versionsDir, `v${seq}.ncraft`);
         if (!fs.existsSync(versionFile)) return res.status(404).json({ error: 'Version not found' });
 
-        const parsed = JSON.parse(fs.readFileSync(versionFile, 'utf8'));
+        let rawSnapshot;
+        try {
+          rawSnapshot = fs.readFileSync(versionFile, 'utf8');
+        } catch (readErr) {
+          if (readErr && readErr.code === 'ENOENT') {
+            return res.status(404).json({ error: 'Version not found' });
+          }
+          throw readErr;
+        }
+
+        let parsed;
+        try {
+          parsed = JSON.parse(rawSnapshot);
+        } catch {
+          return res.status(422).json({ error: 'Snapshot is corrupt: Invalid JSON' });
+        }
         // Never restore unchecked data — a corrupt snapshot must not brick the live file.
-        const diagramData = parsed.data || parsed;
+        const diagramData = parsed && typeof parsed === 'object' ? (parsed.data || parsed) : parsed;
         const validationError = validateDiagramData(diagramData);
         if (validationError) return res.status(422).json({ error: `Snapshot is corrupt: ${validationError}` });
 
@@ -500,6 +659,7 @@ router.post('/:id/versions/:seq/restore', authenticateToken, (req, res) => {
             vIndex.push({ seq: vSeq, createdAt: now, label: 'pre-restore backup', name: project.name, size: vSize });
             while (vIndex.length > MAX_VERSIONS_PER_PROJECT) {
               const oldest = vIndex.shift();
+              if (!Number.isInteger(oldest?.seq)) continue;
               try {
                 const oldFile = path.join(versionsDir, `v${oldest.seq}.ncraft`);
                 if (fs.existsSync(oldFile)) fs.unlinkSync(oldFile);
@@ -512,19 +672,24 @@ router.post('/:id/versions/:seq/restore', authenticateToken, (req, res) => {
         }
 
         // Refresh envelope meta on restore so timestamps stay coherent
+        const existingMeta = parsed.meta && typeof parsed.meta === 'object' && !Array.isArray(parsed.meta)
+          ? parsed.meta
+          : {};
         const restoredEnvelope = {
           ...parsed,
           data: diagramData,
-          meta: { ...(parsed.meta || {}), id: projectId, name: restoredName, updatedAt: now },
+          meta: { ...existingMeta, id: projectId, name: restoredName, updatedAt: now },
         };
         const content = JSON.stringify(restoredEnvelope, null, 2);
+        fs.mkdirSync(path.dirname(liveFile), { recursive: true });
         atomicWriteFileSync(liveFile, content);
 
         db.run(
           `UPDATE projects SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
           [restoredName, now, projectId, userId],
-          (dbErr) => {
+          function (dbErr) {
             if (dbErr) return res.status(500).json({ error: 'Restored file but failed to update timestamp' });
+            if (this.changes === 0) return res.status(404).json({ error: 'Project not found' });
             res.json({
               message: 'Version restored',
               restoredAt: now,
@@ -578,7 +743,7 @@ router.delete('/:id/versions/:seq', authenticateToken, (req, res) => {
 router.put('/:id/rename', authenticateToken, (req, res) => {
   const { userId, username } = req.user;
   const projectId = req.params.id;
-  const { name } = req.body ?? {};
+  const { name, revision } = req.body ?? {};
 
   if (typeof name !== 'string' || !name.trim()) {
     return res.status(400).json({ error: 'Project name is required' });
@@ -596,29 +761,61 @@ router.put('/:id/rename', authenticateToken, (req, res) => {
       }
 
       // Update envelope file (atomic)
-      const filePath = getProjectPath(username, projectId);
-      if (fs.existsSync(filePath)) {
-        try {
-          const content = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-          if (content.meta) {
-            content.meta.name = cleanName;
-            content.meta.updatedAt = now;
-          }
-          content.updatedAt = now;
-          atomicWriteFileSync(filePath, JSON.stringify(content, null, 2));
-        } catch {
-          // continue
+      let updatedRevision;
+      try {
+        const filePath = getProjectPath(username, projectId);
+        if (isStaleRevision(revision, project.name, filePath)) {
+          return res.status(409).json({ error: revisionConflict });
         }
+        if (fs.existsSync(filePath)) {
+          let rawContent;
+          try {
+            rawContent = fs.readFileSync(filePath, 'utf8');
+          } catch (readErr) {
+            if (!readErr || readErr.code !== 'ENOENT') throw readErr;
+          }
+          if (rawContent !== undefined) {
+            let content;
+            try {
+              content = JSON.parse(rawContent);
+            } catch {
+              // Keep renaming DB metadata even if the file JSON is corrupt,
+              // while keeping the returned revision synced to the stored bytes.
+              updatedRevision = projectRevision(cleanName, rawContent);
+            }
+            if (content && typeof content === 'object' && !Array.isArray(content)) {
+              if (content.meta && typeof content.meta === 'object' && !Array.isArray(content.meta)) {
+                content.meta.name = cleanName;
+                content.meta.updatedAt = now;
+              }
+              content.updatedAt = now;
+              const updatedContent = JSON.stringify(content, null, 2);
+              atomicWriteFileSync(filePath, updatedContent);
+              updatedRevision = projectRevision(cleanName, updatedContent);
+            }
+          }
+        }
+      } catch (fsErr) {
+        console.error('Rename file error:', fsErr);
+        return res.status(500).json({ error: 'Failed to rename project' });
       }
 
       db.run(
         `UPDATE projects SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
         [cleanName, now, projectId, userId],
-        (dbErr) => {
+        function (dbErr) {
           if (dbErr) {
             return res.status(500).json({ error: 'Failed to rename project' });
           }
-          res.json({ message: 'Project renamed', name: cleanName, updatedAt: now });
+          if (this.changes === 0) {
+            return res.status(404).json({ error: 'Project not found' });
+          }
+          res.json({
+            message: 'Project renamed',
+            name: cleanName,
+            updatedAt: now,
+            ...(updatedRevision ? { revision: updatedRevision } : {}),
+          });
         }
       );
     }
@@ -630,22 +827,27 @@ router.delete('/:id', authenticateToken, (req, res) => {
   const { userId, username } = req.user;
   const projectId = req.params.id;
 
-  db.get(
-    `SELECT * FROM projects WHERE id = ? AND user_id = ?`,
+  // Delete the DB row first so concurrent saves/renames cannot observe the row
+  // and recreate files after disk cleanup.
+  db.run(
+    `DELETE FROM projects WHERE id = ? AND user_id = ?`,
     [projectId, userId],
-    (err, project) => {
-      if (err || !project) {
+    function (dbErr) {
+      if (dbErr) {
+        return res.status(500).json({ error: 'Failed to delete project from database' });
+      }
+      if (this.changes === 0) {
         return res.status(404).json({ error: 'Project not found' });
       }
 
       // Remove file from disk
-      const filePath = getProjectPath(username, projectId);
-      if (fs.existsSync(filePath)) {
-        try {
+      try {
+        const filePath = getProjectPath(username, projectId);
+        if (fs.existsSync(filePath)) {
           fs.unlinkSync(filePath);
-        } catch (unlinkErr) {
-          console.warn(`Warning: Failed to delete project file ${filePath}:`, unlinkErr.message);
         }
+      } catch (unlinkErr) {
+        console.warn('Warning: Failed to delete project file:', unlinkErr.message);
       }
 
       // Remove the version-history directory too — otherwise every deleted
@@ -659,16 +861,7 @@ router.delete('/:id', authenticateToken, (req, res) => {
         console.warn('Warning: Failed to delete project versions dir:', versionsErr.message);
       }
 
-      db.run(
-        `DELETE FROM projects WHERE id = ? AND user_id = ?`,
-        [projectId, userId],
-        (dbErr) => {
-          if (dbErr) {
-            return res.status(500).json({ error: 'Failed to delete project from database' });
-          }
-          res.json({ message: 'Project deleted successfully' });
-        }
-      );
+      res.json({ message: 'Project deleted successfully' });
     }
   );
 });

@@ -6,6 +6,7 @@ node_modules/
 dist/
 dist-ssr/
 *.local
+/NodeCraft Launcher.exe
 
 # Server runtime data & user project files (keeps folder structure intact)
 server/data/*.db

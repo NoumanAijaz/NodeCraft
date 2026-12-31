@@ -76,19 +76,19 @@ async function parseJsonResponse(res: Response, endpoint: string, authorization?
       data = JSON.parse(text);
     } else {
       // Non-JSON 200 (e.g., proxied index.html) — treat as error
-      if (!res.ok) throw new Error(`Server error (${res.status} ${res.statusText})`);
+      if (!res.ok) throw new ApiError(`Server error (${res.status} ${res.statusText})`, res.status);
       throw new Error('Invalid JSON response from server');
     }
   } catch (e: any) {
-    if (e.message?.includes('Invalid JSON')) throw e;
+    if (e instanceof ApiError || e.message?.includes('Invalid JSON')) throw e;
     if (!res.ok) {
-      throw new Error(`Server error (${res.status} ${res.statusText})`);
+      throw new ApiError(`Server error (${res.status} ${res.statusText})`, res.status);
     }
     throw new Error('Invalid JSON response from server');
   }
 
   if (!res.ok) {
-    throw new ApiError(data.error || `Server error (${res.status})`, res.status);
+    throw new ApiError(data?.error || `Server error (${res.status})`, res.status);
   }
   return data;
 }

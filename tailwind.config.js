@@ -50,6 +50,7 @@ export default {
         'scale-in': 'scaleIn 0.2s ease-out',
         'toast-in': 'toastIn 0.4s ease-out',
         'toast-out': 'toastOut 0.3s ease-in forwards',
+        'shake': 'shake 0.4s cubic-bezier(.36,.07,.19,.97) both',
       },
       keyframes: {
         fadeIn: {
@@ -75,6 +76,12 @@ export default {
         toastOut: {
           '0%': { transform: 'translateX(0) scale(1)', opacity: '1' },
           '100%': { transform: 'translateX(100%) scale(0.9)', opacity: '0' },
+        },
+        shake: {
+          '10%, 90%': { transform: 'translate3d(-2px, 0, 0)' },
+          '20%, 80%': { transform: 'translate3d(4px, 0, 0)' },
+          '30%, 50%, 70%': { transform: 'translate3d(-8px, 0, 0)' },
+          '40%, 60%': { transform: 'translate3d(8px, 0, 0)' },
         },
       },
       borderRadius: {

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { toPng } from 'html-to-image';
 import { useDiagramStore } from '../../src/store/useDiagramStore';
 import { exportNodesToPng } from '../../src/utils/pngExport';
+import { exportToSVG } from '../../src/utils/svgExport';
 import { parseMermaid } from '../../src/utils/mermaid';
 import { api } from '../../src/utils/api';
 
@@ -74,6 +75,26 @@ it('keeps both output dimensions positive for a very wide diagram', async () => 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('exports the selected fill for text blocks, frames, and portals', () => {
+  for (const shapeType of ['text', 'frame', 'portal']) {
+    const shape = { ...node(shapeType), data: { shapeType, label: '', color: '#137b68' } };
+    expect(exportToSVG([shape], [])).toContain('fill="#137b68"');
+  }
+});
+
+it('translates same-side routes into the SVG viewBox', () => {
+  const nodes = [
+    { ...node('a'), position: { x: 300, y: 400 } },
+    { ...node('b'), position: { x: 300, y: 600 } },
+  ];
+  const svg = exportToSVG(nodes, [
+    { id: 'curve', source: 'a', target: 'b', sourceHandle: 'right', targetHandle: 'right', type: 'default' },
+    { id: 'straight', source: 'b', target: 'a', sourceHandle: 'left', targetHandle: 'left', type: 'straight' },
+  ]);
+  expect(svg).toContain('M 210 90 C 242 90 242 290 210 290');
+  expect(svg).toContain('M 50 290 L 18 290 L 18 90 L 50 90');
 });
 
 it('preserves literal delimiters in Mermaid labels', () => {

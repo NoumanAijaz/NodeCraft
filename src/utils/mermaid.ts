@@ -59,6 +59,27 @@ function parseLabelText(label: string): { text: string; lines: number } {
   return { text: unescaped.slice(0, 300), lines: lines.length };
 }
 
+function splitStatements(line: string): string[] {
+  const statements: string[] = [];
+  let start = 0;
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '\\' && inQuotes) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+    } else if (ch === ';' && !inQuotes) {
+      statements.push(line.slice(start, i));
+      start = i + 1;
+    }
+  }
+  statements.push(line.slice(start));
+  return statements;
+}
+
 /**
  * Parse a subset of Mermaid flowchart syntax into NodeCraft nodes/edges.
  * Supports: graph/flowchart TD|TB|LR|RL headers, node shapes [] () {} (( )) [( )],
@@ -87,14 +108,20 @@ export function parseMermaid(text: string): MermaidParseResult {
   const lines = text.split('\n');
   for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
     const rawLine = lines[lineIdx];
-    const line = rawLine.trim();
+    let line = rawLine.trim();
     if (!line || line.startsWith('%%')) continue;
 
     const headerMatch = line.match(/^(graph|flowchart)\s+(TD|TB|LR|RL|BT)\b/i);
     if (headerMatch) {
       direction = headerMatch[2].toUpperCase();
       sawHeader = true;
-      continue;
+      const rest = line.slice(headerMatch[0].length).trim();
+      if (rest.startsWith(';')) {
+        line = rest.slice(1).trim();
+        if (!line || line.startsWith('%%')) continue;
+      } else {
+        continue;
+      }
     }
 
     if (/^(subgraph\b|end\b|classDef\b|class\s|style\s|click\s|linkStyle\s|direction\s)/i.test(line)) {
@@ -106,7 +133,7 @@ export function parseMermaid(text: string): MermaidParseResult {
       continue;
     }
 
-    for (const stmt of line.split(';')) {
+    for (const stmt of splitStatements(line)) {
       let s = stmt.trim();
       if (!s) continue;
 
@@ -185,9 +212,12 @@ export function parseMermaid(text: string): MermaidParseResult {
   // Longest-path-from-root ranking. A node's rank is its own max incoming
   // depth — we must NOT overwrite it with the subtree's deepest rank.
   const computeRank = (id: string, depth: number, visited: Set<string>): number => {
-    if (visited.has(id)) return rank.get(id) ?? depth; // cycle guard
+    const prevRank = rank.get(id);
+    if (visited.has(id) || (prevRank !== undefined && depth <= prevRank)) {
+      return prevRank ?? depth; // cycle guard & DAG memoization
+    }
     visited.add(id);
-    const current = Math.max(rank.get(id) ?? 0, depth);
+    const current = Math.max(prevRank ?? 0, depth);
     rank.set(id, current);
     let maxChild = current;
     for (const child of childrenMap.get(id) || []) {
@@ -291,3 +321,96 @@ export const MERMAID_EXAMPLE = `graph TD
     B -->|No| D[Debug]
     D -.-> B
     C --> E[(Database)]`;
+
+function escapeMermaidText(raw: string): string {
+  return raw
+    .replace(/\r\n|\r|\n/g, '<br/>')
+    .replace(/;/g, ',');
+}
+
+function formatMermaidLabel(rawLabel: string, shapeType: string): string {
+  const escaped = escapeMermaidText(rawLabel);
+
+  if (shapeType === 'circle') {
+    if (!escaped.includes(')')) {
+      const safe = escaped.includes('"') ? escaped.replace(/"/g, '\\"') : escaped;
+      return `(("${safe}"))`;
+    }
+    const safe = escaped.includes('"') ? escaped.replace(/"/g, "'") : escaped;
+    return `("${safe}")`;
+  }
+
+  if (shapeType === 'diamond') {
+    if (!escaped.includes('"')) return `{"${escaped}"}`;
+    if (!escaped.includes('}')) return `{"${escaped.replace(/"/g, '\\"')}"}`;
+    return `{"${escaped.replace(/"/g, "'")}"}`;
+  }
+
+  if (shapeType === 'cylinder') {
+    const noBracket = escaped.replace(/\]/g, ')');
+    const safe = noBracket.includes('"') ? noBracket.replace(/"/g, '\\"') : noBracket;
+    return `[("${safe}")]`;
+  }
+
+  // rectangle and all other box-like NodeCraft shapes
+  if (!escaped.includes('"')) return `["${escaped}"]`;
+  if (!escaped.includes(']')) return `["${escaped.replace(/"/g, '\\"')}"]`;
+  return `["${escaped.replace(/"/g, "'")}"]`;
+}
+
+/**
+ * Convert active-canvas NodeCraft nodes and edges into Mermaid `flowchart TD`
+ * syntax that round-trips cleanly back through `parseMermaid`.
+ */
+export function exportToMermaid(
+  nodes: Node[],
+  edges: Edge[],
+  activeCanvasId: string | null = null
+): string {
+  const activeNodes = nodes.filter((n) => {
+    const portalId = (n.data as { portalId?: string } | undefined)?.portalId;
+    return activeCanvasId ? portalId === activeCanvasId : !portalId;
+  });
+
+  const idMap = new Map<string, string>();
+  const lines: string[] = ['flowchart TD'];
+
+  activeNodes.forEach((node, index) => {
+    const mermaidId = `N${index + 1}`;
+    idMap.set(node.id, mermaidId);
+    const data = (node.data ?? {}) as {
+      label?: unknown;
+      stickerEmoji?: unknown;
+      shapeType?: unknown;
+    };
+    const shapeType = typeof data.shapeType === 'string' ? data.shapeType : 'rectangle';
+    const rawLabel =
+      shapeType === 'sticker'
+        ? String(data.stickerEmoji || data.label || '')
+        : typeof data.label === 'string'
+          ? data.label
+          : '';
+    lines.push(`    ${mermaidId}${formatMermaidLabel(rawLabel, shapeType)}`);
+  });
+
+  for (const edge of edges) {
+    const srcId = idMap.get(edge.source);
+    const tgtId = idMap.get(edge.target);
+    if (!srcId || !tgtId || srcId === tgtId) continue;
+
+    const arrow = edge.animated ? '-.->' : '-->';
+    const rawEdgeLabel = typeof edge.label === 'string' ? edge.label.trim() : '';
+    if (rawEdgeLabel) {
+      const safeEdgeLabel = rawEdgeLabel
+        .replace(/\r\n|\r|\n/g, ' ')
+        .replace(/\|/g, '/')
+        .replace(/;/g, ',')
+        .slice(0, 80);
+      lines.push(`    ${srcId} ${arrow}|${safeEdgeLabel}| ${tgtId}`);
+    } else {
+      lines.push(`    ${srcId} ${arrow} ${tgtId}`);
+    }
+  }
+
+  return lines.join('\n');
+}

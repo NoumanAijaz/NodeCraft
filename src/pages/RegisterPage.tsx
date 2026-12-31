@@ -1,23 +1,37 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../utils/api';
-import { LayoutGrid, UserPlus, User, Lock, AlertCircle, ArrowLeft, CheckCircle2 } from 'lucide-react';
+import { LayoutGrid, UserPlus, User, Lock, AlertCircle, ArrowLeft, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 
 export const RegisterPage: React.FC = () => {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const { login } = useAuth();
   const navigate = useNavigate();
+  const mountedRef = useRef(true);
+  const submittingRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current || loading) return;
     const cleanUsername = username.trim();
     if (!cleanUsername || !password || !confirmPassword) {
       setError('Please fill in all fields');
+      return;
+    }
+
+    if (cleanUsername.length < 3 || cleanUsername.length > 20 || !/^[a-zA-Z0-9_-]+$/.test(cleanUsername)) {
+      setError('Username must be 3–20 characters (letters, numbers, _ or -)');
       return;
     }
 
@@ -31,17 +45,22 @@ export const RegisterPage: React.FC = () => {
       return;
     }
 
+    submittingRef.current = true;
     setError('');
     setLoading(true);
 
     try {
       const data = await api.post('/auth/register', { username: cleanUsername, password });
+      if (!mountedRef.current) return;
       login(data.token, data.user);
       setLoading(false);
       navigate('/dashboard');
     } catch (err: any) {
-      setError(err.message || 'Registration failed. Please try another username.');
+      if (!mountedRef.current) return;
+      setError(err?.message || 'Registration failed. Please try another username.');
       setLoading(false);
+    } finally {
+      submittingRef.current = false;
     }
   };
 
@@ -105,14 +124,22 @@ export const RegisterPage: React.FC = () => {
             <div className="relative">
               <Lock className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" size={18} />
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Create a password"
-                className="w-full bg-slate-950/60 border border-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl pl-10 pr-4 py-2.5 text-sm text-slate-100 placeholder-slate-500 outline-none transition-all"
+                className="w-full bg-slate-950/60 border border-slate-800 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 rounded-xl pl-10 pr-10 py-2.5 text-sm text-slate-100 placeholder-slate-500 outline-none transition-all"
                 autoComplete="new-password"
                 required
               />
+              <button
+                type="button"
+                onClick={() => setShowPassword(!showPassword)}
+                className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-300 transition-colors"
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+              >
+                {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
             </div>
           </div>
 
@@ -123,7 +150,7 @@ export const RegisterPage: React.FC = () => {
             <div className="relative">
               <CheckCircle2 className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-500" size={18} />
               <input
-                type="password"
+                type={showPassword ? 'text' : 'password'}
                 value={confirmPassword}
                 onChange={(e) => setConfirmPassword(e.target.value)}
                 placeholder="Confirm password"

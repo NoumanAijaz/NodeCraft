@@ -27,6 +27,17 @@ export const JWT_SECRET = (() => {
 // real password check — otherwise login latency leaks which usernames exist.
 const DUMMY_BCRYPT_HASH = bcrypt.hashSync('nodecraft-timing-equalizer', 10);
 
+function ensureUserFolder(username) {
+  const base = path.resolve(projectsDir);
+  const userFolder = path.resolve(path.join(base, username));
+  if (!userFolder.startsWith(base + path.sep)) {
+    throw new Error('Invalid user folder path');
+  }
+  if (!fs.existsSync(userFolder)) {
+    fs.mkdirSync(userFolder, { recursive: true });
+  }
+}
+
 // Auth middleware to verify JWT
 export const authenticateToken = (req, res, next) => {
   const authHeader = req.headers['authorization'];
@@ -99,23 +110,26 @@ router.post('/register', async (req, res) => {
 
         const userId = this.lastID;
 
-        // Ensure user projects folder exists
-        const userFolder = path.join(projectsDir, cleanUsername);
-        if (!fs.existsSync(userFolder)) {
-          fs.mkdirSync(userFolder, { recursive: true });
+        try {
+          // Ensure user projects folder exists
+          ensureUserFolder(cleanUsername);
+
+          const token = jwt.sign(
+            { userId, username: cleanUsername },
+            JWT_SECRET,
+            { expiresIn: '7d' }
+          );
+
+          return res.status(201).json({
+            message: 'User registered successfully',
+            token,
+            user: { id: userId, username: cleanUsername }
+          });
+        } catch {
+          db.run(`DELETE FROM users WHERE id = ?`, [userId], () => {
+            return res.status(500).json({ error: 'Failed to initialize user workspace' });
+          });
         }
-
-        const token = jwt.sign(
-          { userId, username: cleanUsername },
-          JWT_SECRET,
-          { expiresIn: '7d' }
-        );
-
-        return res.status(201).json({
-          message: 'User registered successfully',
-          token,
-          user: { id: userId, username: cleanUsername }
-        });
       }
     );
   } catch {
@@ -172,23 +186,24 @@ router.post('/login', (req, res) => {
         return res.status(401).json({ error: 'Invalid username or password' });
       }
 
-      // Ensure user projects folder exists
-      const userFolder = path.join(projectsDir, cleanUsername);
-      if (!fs.existsSync(userFolder)) {
-        fs.mkdirSync(userFolder, { recursive: true });
+      try {
+        // Ensure user projects folder exists
+        ensureUserFolder(cleanUsername);
+
+        const token = jwt.sign(
+          { userId: user.id, username: cleanUsername },
+          JWT_SECRET,
+          { expiresIn: '7d' }
+        );
+
+        return res.json({
+          message: 'Login successful',
+          token,
+          user: { id: user.id, username: cleanUsername }
+        });
+      } catch {
+        return res.status(500).json({ error: 'Authentication failed' });
       }
-
-      const token = jwt.sign(
-        { userId: user.id, username: cleanUsername },
-        JWT_SECRET,
-        { expiresIn: '7d' }
-      );
-
-      return res.json({
-        message: 'Login successful',
-        token,
-        user: { id: user.id, username: cleanUsername }
-      });
     }
   );
 });
@@ -199,7 +214,10 @@ router.get('/me', authenticateToken, (req, res) => {
     `SELECT id, username, created_at FROM users WHERE id = ?`,
     [req.user.userId],
     (err, user) => {
-      if (err || !user) {
+      if (err) {
+        return res.status(500).json({ error: 'Database error' });
+      }
+      if (!user) {
         return res.status(404).json({ error: 'User not found' });
       }
       res.json({ user });

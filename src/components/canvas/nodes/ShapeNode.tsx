@@ -1,10 +1,10 @@
-import React, { useState, useEffect, useRef, useMemo, memo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useReducer, memo } from 'react';
 import { Handle, Position } from '@xyflow/react';
 import { NodeResizer } from '@xyflow/react';
 import type { NodeProps } from '@xyflow/react';
 import type { ShapeNodeData, ShapeNode as ShapeNodeType } from '../../../types/diagram';
 import { useDiagramStore, getAbsolutePosition } from '../../../store/useDiagramStore';
-import { colorGradients } from '../../../constants/colors';
+import { getColorGradient, getContrastingTextColor, getDefaultFillColor, sanitizeColor } from '../../../constants/colors';
 import { useToast } from '../../../context/ToastContext';
 import { Image as ImageIcon, Lock, User, Calendar, FileText } from 'lucide-react';
 
@@ -26,11 +26,11 @@ function isSafeImageUrl(url: string | undefined): boolean {
   if (!url || typeof url !== 'string') return false;
   const v = url.trim();
   if (v.startsWith('data:image/')) {
-    // Must be base64 image, not text/html
-    return /^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(v) && v.length < 500000;
+    // Must be base64 image, not text/html; allow up to ~2MB binary (~2.8M base64 chars)
+    return /^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(v) && v.length < 3_000_000;
   }
   if (/^https:\/\//i.test(v)) return v.length < 2000;
-  if (/^http:\/\/localhost/i.test(v)) return v.length < 2000;
+  if (/^http:\/\/localhost(?::\d+)?(?:\/|$)/i.test(v)) return v.length < 2000;
   return false;
 }
 
@@ -94,10 +94,14 @@ const TagsOverlay = memo(function TagsOverlay({ tags }: { tags?: string[] }) {
 
 const VoteBadge = memo(function VoteBadge({ id, votes }: { id: string; votes: number }) {
   const updateNodeData = useDiagramStore((state) => state.updateNodeData);
-  const [hasVoted, setHasVoted] = useState<boolean>(() => safeReadJSON<string[]>('nodecraft_votes', []).includes(id));
+  const [, forceRender] = useReducer((x: number) => x + 1, 0);
+  // Read fresh localStorage on render so ContextToolbar mutations stay in sync
+  const hasVoted = safeReadJSON<string[]>('nodecraft_votes', []).includes(id);
 
   const handleClick = (e: React.MouseEvent) => {
     e.stopPropagation();
+    const state = useDiagramStore.getState();
+    if (state.isLocked || state.presentationMode) return;
     // Re-read fresh state on click so rapid double-clicks toggle correctly.
     const userVotes = safeReadJSON<string[]>('nodecraft_votes', []);
     const voted = userVotes.includes(id);
@@ -112,7 +116,7 @@ const VoteBadge = memo(function VoteBadge({ id, votes }: { id: string; votes: nu
       nextUserVotes.push(id);
     }
     try { localStorage.setItem('nodecraft_votes', JSON.stringify(nextUserVotes)); } catch { /* ignore quota */ }
-    setHasVoted(!voted);
+    forceRender();
     updateNodeData(id, { votes: newVotes });
   };
 
@@ -131,10 +135,14 @@ const VoteBadge = memo(function VoteBadge({ id, votes }: { id: string; votes: nu
 
 const ReactionsBar = memo(function ReactionsBar({ id, reactions }: { id: string; reactions: Record<string, number> }) {
   const updateNodeData = useDiagramStore((state) => state.updateNodeData);
-  const [myReactions, setMyReactions] = useState<string[]>(() => safeReadJSON<Record<string, string[]>>('nodecraft_reactions', {})[id] || []);
+  const [, forceRender] = useReducer((x: number) => x + 1, 0);
+  // Read fresh localStorage on render so ContextToolbar mutations stay in sync
+  const myReactions = safeReadJSON<Record<string, string[]>>('nodecraft_reactions', {})[id] || [];
 
   const makeToggle = (emoji: string, count: number) => (e: React.MouseEvent) => {
     e.stopPropagation();
+    const state = useDiagramStore.getState();
+    if (state.isLocked || state.presentationMode) return;
     // Re-read fresh state on click so rapid double-clicks toggle correctly.
     const freshUserReactions = safeReadJSON<Record<string, string[]>>('nodecraft_reactions', {});
     const freshNodeReactions = freshUserReactions[id] || [];
@@ -151,7 +159,7 @@ const ReactionsBar = memo(function ReactionsBar({ id, reactions }: { id: string;
     }
     freshUserReactions[id] = newNodeReactions;
     try { localStorage.setItem('nodecraft_reactions', JSON.stringify(freshUserReactions)); } catch { /* ignore quota */ }
-    setMyReactions([...newNodeReactions]);
+    forceRender();
 
     const nextReactions = { ...reactions };
     if (newCount <= 0) {
@@ -225,6 +233,8 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   const [imageError, setImageError] = useState(false);
   const updateNodeData = useDiagramStore((state) => state.updateNodeData);
   const theme = useDiagramStore((state) => state.theme);
+  const isCanvasLocked = useDiagramStore((state) => state.isLocked);
+  const presentationMode = useDiagramStore((state) => state.presentationMode);
   const { showToast } = useToast();
   // Tracks whether label editing is active so Escape can cancel the edit
   // without committing in-progress text (blur may fire with stale text after unmount).
@@ -238,9 +248,31 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   const shapeData = data as ShapeNodeData;
   const { shapeType, color, borderColor, borderWidth, fontSize, align, bold, italic, textColor, fontFamily, locked, tags, reactions, votes, assignee, dueDate, status, stickerEmoji, notes, rotation } = shapeData;
 
+  const editEligibilityRef = useRef({ locked, shapeType, imageUrl: shapeData.imageUrl });
+  editEligibilityRef.current = { locked, shapeType, imageUrl: shapeData.imageUrl };
+
+  useEffect(() => {
+    const handleEditEvent = (event: Event) => {
+      const detail = (event as CustomEvent<{ id?: string }>).detail;
+      if (!detail || detail.id !== id) return;
+      const storeState = useDiagramStore.getState();
+      if (storeState.isLocked || storeState.presentationMode) return;
+      const current = editEligibilityRef.current;
+      if (current.locked) return;
+      if (current.shapeType === 'drawing' || current.shapeType === 'sticker') return;
+      if (current.shapeType === 'image' && !isSafeImageUrl(current.imageUrl)) return;
+      editingRef.current = true;
+      setIsEditing(true);
+    };
+    window.addEventListener('nodecraft-edit-node', handleEditEvent);
+    return () => window.removeEventListener('nodecraft-edit-node', handleEditEvent);
+  }, [id]);
+
   const isTextOnly = shapeType === 'text';
   const isDiamond = shapeType === 'diamond';
   const isCircle = shapeType === 'circle';
+  const fill = sanitizeColor(color, getDefaultFillColor(shapeType));
+  const defaultPortal = shapeType === 'portal' && fill === getDefaultFillColor('portal');
 
   const fontFamilyStyle = useMemo(() => {
     switch (fontFamily) {
@@ -255,7 +287,28 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     }
   }, [fontFamily]);
 
+  const enterPortal = (portalId: string) => {
+    const state = useDiagramStore.getState();
+    if (state.presentationMode) return;
+    const temporal = useDiagramStore.temporal.getState();
+    const wasTracking = temporal.isTracking;
+    if (wasTracking) temporal.pause();
+    try {
+      const hasSelectedNode = state.nodes.some((n) => n.selected);
+      const hasSelectedEdge = state.edges.some((e) => e.selected);
+      useDiagramStore.setState({
+        activeCanvasId: portalId,
+        ...(hasSelectedNode ? { nodes: state.nodes.map((n) => (n.selected ? { ...n, selected: false } : n)) } : {}),
+        ...(hasSelectedEdge ? { edges: state.edges.map((e) => (e.selected ? { ...e, selected: false } : e)) } : {}),
+      });
+    } finally {
+      if (wasTracking) temporal.resume();
+    }
+  };
+
   const startEditing = () => {
+    const state = useDiagramStore.getState();
+    if (state.isLocked || state.presentationMode) return;
     editingRef.current = true;
     setIsEditing(true);
   };
@@ -266,7 +319,6 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     const original = (shapeData.label as string) || '';
     setText(original);
     setIsEditing(false);
-    updateNodeData(id, { label: original });
   };
 
   useEffect(() => {
@@ -283,8 +335,18 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   }, [isEditing]);
 
   useEffect(() => {
-    setText((shapeData.label as string) || '');
-  }, [shapeData.label]);
+    if (isEditing && (isCanvasLocked || presentationMode || locked)) {
+      editingRef.current = false;
+      setText((shapeData.label as string) || '');
+      setIsEditing(false);
+    }
+  }, [isEditing, isCanvasLocked, presentationMode, locked, shapeData.label]);
+
+  useEffect(() => {
+    if (!isEditing) {
+      setText((shapeData.label as string) || '');
+    }
+  }, [shapeData.label, isEditing]);
 
   // Reset the editor if the node's shape type changes while it is mounted.
   useEffect(() => {
@@ -300,7 +362,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     if (!editingRef.current) return;
     editingRef.current = false;
     setIsEditing(false);
-    updateNodeData(id, { label: text });
+    const state = useDiagramStore.getState();
+    if (state.isLocked || state.presentationMode || locked) return;
+    if (text !== ((shapeData.label as string) || '')) {
+      updateNodeData(id, { label: text });
+    }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
@@ -335,30 +401,35 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     return 9;
   };
 
+  const lineCount = Math.max(1, (text || '').split('\n').length);
+
   const textStyle: React.CSSProperties = useMemo(() => ({
     // For stickies, respect an explicit user-set fontSize first; only auto-size if none.
     fontSize: `${shapeType === 'sticky' ? (fontSize || getStickyFontSize(text || '')) : (fontSize || 14)}px`,
     textAlign: align || 'center',
     fontWeight: bold ? 'bold' : 'normal',
     fontStyle: italic ? 'italic' : 'normal',
-    color: shapeType === 'portal' ? '#ffffff' : (textColor || (isTextOnly ? (theme === 'dark' ? '#f8fafc' : '#1e293b') : '#1e293b')),
+    color: textColor || (defaultPortal ? '#ffffff' : isTextOnly && fill === 'transparent' && theme === 'dark' ? '#f8fafc' : getContrastingTextColor(fill)),
     lineHeight: 1.4,
+    whiteSpace: 'pre-wrap',
     wordBreak: 'break-word' as const,
     width: isDiamond ? '100%' : undefined,
     padding: isDiamond ? '8px' : undefined,
     fontFamily: fontFamilyStyle,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [shapeType, fontSize, text, align, bold, italic, textColor, isTextOnly, theme, isDiamond, fontFamilyStyle]);
+  }), [shapeType, fontSize, text, align, bold, italic, textColor, defaultPortal, isTextOnly, fill, theme, isDiamond, fontFamilyStyle]);
 
-  const gradient = colorGradients[color || '#ffffff'] || colorGradients['#ffffff'];
+  const [startColor, endColor] = useMemo(() => getColorGradient(fill), [fill]);
+  const solidFill = startColor === endColor;
+  const background = solidFill ? startColor : `linear-gradient(135deg, ${startColor}, ${endColor})`;
   const shapeStyle = shapeStyles[shapeType] || shapeStyles.rectangle;
 
   // Standard shapes (rectangle, sticky, text) base style — defined before the
   // per-shape early returns so Hook call order stays stable across shape types.
   const baseStyle: React.CSSProperties = useMemo(() => ({
-    background: isTextOnly ? 'transparent' : `linear-gradient(135deg, ${gradient[0]}, ${gradient[1]})`,
+    background: isTextOnly ? fill : background,
     borderColor: isTextOnly ? 'transparent' : (borderColor || '#cbd5e1'),
-    borderWidth: isTextOnly ? '0px' : `${borderWidth || 2}px`,
+    borderWidth: isTextOnly ? '0px' : `${borderWidth ?? 2}px`,
     borderStyle: 'solid',
     display: 'flex',
     alignItems: 'center',
@@ -373,7 +444,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     width: '100%',
     height: '100%',
     position: 'relative',
-  }), [isTextOnly, gradient, borderColor, borderWidth, shapeType, selected]);
+  }), [isTextOnly, fill, background, borderColor, borderWidth, shapeType, selected]);
 
   const resolvedShapeStyle: React.CSSProperties = useMemo(() => {
     const shape = { ...baseStyle };
@@ -386,7 +457,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       shape.alignItems = 'flex-start';
     } else if (shapeType === 'portal') {
       shape.borderRadius = '50%';
-      shape.background = 'radial-gradient(circle at center, #3b82f6 0%, #1e3a8a 50%, #0f172a 100%)';
+      shape.background = defaultPortal ? 'radial-gradient(circle at center, #3b82f6 0%, #1e3a8a 50%, #0f172a 100%)' : fill;
       shape.border = '2px solid #60a5fa';
       shape.boxShadow = '0 0 30px rgba(59, 130, 246, 0.6), inset 0 0 20px rgba(0, 0, 0, 0.8)';
     } else {
@@ -394,17 +465,17 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
     }
 
     return shape;
-  }, [baseStyle, isTextOnly, shapeType, shapeStyle.borderRadius]);
+  }, [baseStyle, isTextOnly, shapeType, shapeStyle.borderRadius, defaultPortal, fill]);
 
   // Freehand Pen Drawing shape
   if (shapeType === 'drawing') {
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
 
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={40} 
           minHeight={40} 
           lineClassName="stroke-blue-500"
@@ -421,14 +492,14 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           <svg 
             width="100%" 
             height="100%" 
-            viewBox={`0 0 ${nodeWidth || 100} ${nodeHeight || 80}`}
+            viewBox={`0 0 ${typeof nodeWidth === 'number' && Number.isFinite(nodeWidth) && nodeWidth > 0 ? nodeWidth : 100} ${typeof nodeHeight === 'number' && Number.isFinite(nodeHeight) && nodeHeight > 0 ? nodeHeight : 80}`}
             preserveAspectRatio="none"
             aria-hidden="true"
           >
             <path
               d={shapeData.svgPath || ''}
               stroke={color || '#3b82f6'}
-              strokeWidth={3}
+              strokeWidth={shapeData.borderWidth ?? 3}
               fill="none"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -443,11 +514,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   if (shapeType === 'sticker') {
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
 
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={30} 
           minHeight={30} 
           lineClassName="stroke-blue-500"
@@ -460,7 +531,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
         )}
 
         <div 
-          className="w-full h-full flex items-center justify-center select-none animate-in zoom-in-50 duration-200 leading-none pointer-events-none"
+          className="w-full h-full flex items-center justify-center select-none animate-dropdown-in duration-200 leading-none pointer-events-none"
           style={{
             filter: 'drop-shadow(0 4px 8px rgba(0, 0, 0, 0.18)) drop-shadow(0 1px 3px rgba(0, 0, 0, 0.1))',
             transform: typeof rotation === 'number' ? `rotate(${rotation}deg)` : 'rotate(-5deg)',
@@ -496,11 +567,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   if (isDiamond) {
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
         
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={50} 
           minHeight={50} 
           lineClassName="stroke-blue-500"
@@ -528,15 +599,15 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 w-full h-full" style={{ overflow: 'visible' }} aria-hidden="true">
             <defs>
               <linearGradient id={`grad-${id}`} x1="0%" y1="0%" x2="100%" y2="100%">
-                <stop offset="0%" stopColor={gradient[0]} />
-                <stop offset="100%" stopColor={gradient[1]} />
+                <stop offset="0%" stopColor={startColor} />
+                <stop offset="100%" stopColor={endColor} />
               </linearGradient>
             </defs>
             <polygon
               points="50,0 100,50 50,100 0,50"
-              fill={color === 'transparent' ? 'transparent' : `url(#grad-${id})`}
+              fill={solidFill ? fill : `url(#grad-${id})`}
               stroke={borderColor || '#3b82f6'}
-              strokeWidth={borderWidth || 2}
+              strokeWidth={borderWidth ?? 2}
               vectorEffect="non-scaling-stroke"
               style={{
                 filter: selected 
@@ -560,16 +631,16 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
             }}
           >
             {isEditing ? (
-              <textarea
-                ref={inputRef}
-                value={text}
-                onChange={(e) => setText(e.target.value)}
-                onBlur={handleBlur}
-                onKeyDown={handleKeyDown}
-                className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-hidden text-slate-800 dark:text-slate-200"
-                style={{ ...textStyle, transform: undefined, width: undefined, padding: undefined }}
-                rows={2}
-              />
+                <textarea
+                  ref={inputRef}
+                  value={text}
+                  onChange={(e) => setText(e.target.value)}
+                  onBlur={handleBlur}
+                  onKeyDown={handleKeyDown}
+                  className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-y-auto text-slate-800 dark:text-slate-200"
+                  style={{ ...textStyle, transform: undefined, width: undefined, padding: undefined, maxHeight: '100%' }}
+                  rows={Math.min(6, lineCount)}
+                />
             ) : (
               <div 
                 className="select-none pointer-events-none break-words px-1 w-full"
@@ -590,11 +661,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   if (shapeType === 'cylinder') {
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
         
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={50} 
           minHeight={50} 
           lineClassName="stroke-blue-500"
@@ -622,20 +693,20 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           <svg viewBox="0 0 100 100" preserveAspectRatio="none" className="absolute inset-0 w-full h-full" style={{ overflow: 'visible' }} aria-hidden="true">
             <defs>
               <linearGradient id={`cyl-grad-${id}`} x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor={gradient[0]} />
-                <stop offset="100%" stopColor={gradient[1] === '#ffffff' ? '#e2e8f0' : gradient[1]} />
+                <stop offset="0%" stopColor={startColor} />
+                <stop offset="100%" stopColor={endColor} />
               </linearGradient>
               <linearGradient id={`cyl-top-grad-${id}`} x1="0%" y1="0%" x2="0%" y2="100%">
                 <stop offset="0%" stopColor="#ffffff" stopOpacity={0.6} />
-                <stop offset="100%" stopColor={gradient[0]} />
+                <stop offset="100%" stopColor={startColor} />
               </linearGradient>
             </defs>
             {/* Cylinder body */}
             <path
               d="M 0,15 L 0,85 A 50,15 0 0,0 100,85 L 100,15 A 50,15 0 0,0 0,15 Z"
-              fill={color === 'transparent' ? 'transparent' : `url(#cyl-grad-${id})`}
+              fill={solidFill ? fill : `url(#cyl-grad-${id})`}
               stroke={borderColor || '#64748b'}
-              strokeWidth={borderWidth || 2}
+              strokeWidth={borderWidth ?? 2}
               vectorEffect="non-scaling-stroke"
               style={{
                 filter: selected 
@@ -650,14 +721,14 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
               cy="15"
               rx="50"
               ry="15"
-              fill={color === 'transparent' ? 'transparent' : `url(#cyl-top-grad-${id})`}
+              fill={solidFill ? fill : `url(#cyl-top-grad-${id})`}
               stroke={borderColor || '#64748b'}
-              strokeWidth={borderWidth || 2}
+              strokeWidth={borderWidth ?? 2}
               vectorEffect="non-scaling-stroke"
             />
             {/* Additional line indicators for layers */}
-            <path d="M 0,38 A 50,12 0 0,0 100,38" fill="none" stroke={borderColor || '#64748b'} strokeWidth={borderWidth || 2} strokeOpacity={0.4} vectorEffect="non-scaling-stroke" />
-            <path d="M 0,61 A 50,12 0 0,0 100,61" fill="none" stroke={borderColor || '#64748b'} strokeWidth={borderWidth || 2} strokeOpacity={0.4} vectorEffect="non-scaling-stroke" />
+            <path d="M 0,38 A 50,12 0 0,0 100,38" fill="none" stroke={borderColor || '#64748b'} strokeWidth={borderWidth ?? 2} strokeOpacity={0.4} vectorEffect="non-scaling-stroke" />
+            <path d="M 0,61 A 50,12 0 0,0 100,61" fill="none" stroke={borderColor || '#64748b'} strokeWidth={borderWidth ?? 2} strokeOpacity={0.4} vectorEffect="non-scaling-stroke" />
           </svg>
 
           {/* Text content container */}
@@ -680,9 +751,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
                 onChange={(e) => setText(e.target.value)}
                 onBlur={handleBlur}
                 onKeyDown={handleKeyDown}
-                className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-hidden text-slate-800 dark:text-slate-200"
-                style={textStyle}
-                rows={2}
+                className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-y-auto text-slate-800 dark:text-slate-200"
+                style={{ ...textStyle, maxHeight: '100%' }}
+                rows={Math.min(6, lineCount)}
               />
             ) : (
               <div 
@@ -736,6 +807,8 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       event.target.value = '';
     };
     const triggerUpload = () => {
+      const state = useDiagramStore.getState();
+      if (state.isLocked || state.presentationMode) return;
       fileInputRef.current?.click();
     };
 
@@ -743,11 +816,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
 
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
         
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={50} 
           minHeight={50} 
           lineClassName="stroke-blue-500"
@@ -763,9 +836,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           style={{
             width: '100%',
             height: '100%',
-            background: color === 'transparent' ? 'transparent' : `linear-gradient(135deg, ${gradient[0]}, ${gradient[1]})`,
+            background,
             borderColor: color === 'transparent' ? 'transparent' : (borderColor || '#cbd5e1'),
-            borderWidth: color === 'transparent' ? 0 : `${borderWidth || 2}px`,
+            borderWidth: color === 'transparent' ? 0 : `${borderWidth ?? 2}px`,
             borderStyle: 'solid',
             borderRadius: '8px',
             boxShadow: selected 
@@ -806,7 +879,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
               )}
               {/* Image Caption overlay */}
               <div 
-                className="absolute bottom-0 left-0 right-0 bg-slate-900/60 backdrop-blur-xs p-1 text-center pointer-events-auto"
+                className="absolute bottom-0 left-0 right-0 bg-slate-900/60 backdrop-blur-sm p-1 text-center pointer-events-auto"
                 onDoubleClick={(e) => {
                   e.stopPropagation();
                   if (!locked) startEditing();
@@ -847,11 +920,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
   if (isCircle) {
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
         
         <NodeResizer 
           color="#3b82f6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={60} 
           minHeight={60} 
           lineClassName="stroke-blue-500"
@@ -867,9 +940,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           style={{
             width: '100%',
             height: '100%',
-            background: `linear-gradient(135deg, ${gradient[0]}, ${gradient[1]})`,
+            background,
             borderColor: borderColor || '#3b82f6',
-            borderWidth: `${borderWidth || 2}px`,
+            borderWidth: `${borderWidth ?? 2}px`,
             borderStyle: 'solid',
             borderRadius: '50%',
             boxShadow: selected 
@@ -893,9 +966,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
               onBlur={handleBlur}
               onKeyDown={handleKeyDown}
               placeholder="Circle"
-              className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-hidden text-slate-800 dark:text-slate-200 text-center"
-              style={textStyle}
-              rows={2}
+              className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-y-auto text-slate-800 dark:text-slate-200 text-center"
+              style={{ ...textStyle, maxHeight: '100%' }}
+              rows={Math.min(6, lineCount)}
             />
           ) : (
             <div 
@@ -919,7 +992,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       <>
         <NodeResizer 
           color="#8b5cf6" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={100} 
           minHeight={100} 
           lineClassName="stroke-purple-500"
@@ -935,9 +1008,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           style={{
             width: '100%',
             height: '100%',
-            border: `${borderWidth || 4}px dashed ${borderColor || '#94a3b8'}`,
+            border: `${borderWidth ?? 4}px dashed ${borderColor || '#94a3b8'}`,
             borderRadius: '12px',
-            background: color || 'transparent',
+            background: fill,
             display: 'flex',
             flexDirection: 'column',
             position: 'relative',
@@ -990,15 +1063,24 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       'in-progress': '#f59e0b',
       done: '#10b981'
     };
+    const statusLabels: Record<string, string> = {
+      todo: 'To Do',
+      'in-progress': 'In Progress',
+      done: 'Done',
+    };
     const cardBorderColor = statusColors[status as keyof typeof statusColors] || '#cbd5e1';
+    const statusLabel = statusLabels[status as keyof typeof statusLabels] || 'To Do';
+    const hasCustomCardBg = Boolean(fill && fill.toLowerCase() !== '#ffffff' && fill !== 'transparent');
+    const cardBg = hasCustomCardBg ? fill : (theme === 'dark' ? '#1e293b' : '#ffffff');
+    const cardStroke = selected ? '#3b82f6' : (theme === 'dark' ? '#334155' : '#e2e8f0');
 
     return (
       <>
-        <NodeHandles locked={locked} />
+        <NodeHandles locked={Boolean(locked || isCanvasLocked)} />
 
         <NodeResizer 
           color="#10b981" 
-          isVisible={selected && !locked} 
+          isVisible={selected && !locked && !isCanvasLocked} 
           minWidth={150} 
           minHeight={90} 
           lineClassName="stroke-emerald-500"
@@ -1014,8 +1096,8 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           style={{
             width: '100%',
             height: '100%',
-            background: color || '#ffffff',
-            border: `1px solid ${selected ? '#3b82f6' : '#e2e8f0'}`,
+            background: cardBg,
+            border: `1px solid ${cardStroke}`,
             borderLeft: `5px solid ${cardBorderColor}`,
             borderRadius: '8px',
             boxShadow: selected ? '0 0 0 2px #3b82f6, 0 4px 12px rgba(0,0,0,0.1)' : '0 2px 8px rgba(0,0,0,0.08)',
@@ -1026,11 +1108,10 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
             textAlign: 'left'
           }}
           onDoubleClick={() => !locked && startEditing()}
-          className="dark:bg-slate-800 dark:border-slate-700"
         >
           {/* Header row */}
           <div className="flex justify-between items-center mb-1 text-[9px] font-bold text-gray-400 uppercase tracking-wider">
-            <span>Task ID</span>
+            <span>Task</span>
             <span 
               className="px-1.5 py-0.5 rounded text-[8px]" 
               style={{ 
@@ -1039,7 +1120,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
                 border: `1px solid ${cardBorderColor}40` 
               }}
             >
-              {status || 'To Do'}
+              {statusLabel}
             </span>
           </div>
 
@@ -1060,7 +1141,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
             ) : (
               <div 
                 style={{ fontSize: `${fontSize || 12}px`, fontFamily: fontFamilyStyle }} 
-                className="select-none pointer-events-none break-words font-semibold text-gray-800 dark:text-gray-200 line-clamp-2"
+                className="select-none pointer-events-none whitespace-pre-wrap break-words font-semibold text-gray-800 dark:text-gray-200 line-clamp-2"
               >
                 {text || 'Task Card'}
               </div>
@@ -1091,11 +1172,11 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
 
   return (
     <>
-      {!isTextOnly && <NodeHandles locked={locked} />}
+      {!isTextOnly && <NodeHandles locked={Boolean(locked || isCanvasLocked)} />}
       
       <NodeResizer 
         color="#3b82f6" 
-        isVisible={selected && !locked} 
+        isVisible={selected && !locked && !isCanvasLocked} 
         minWidth={isTextOnly ? 30 : 50} 
         minHeight={isTextOnly ? 20 : 30} 
         lineClassName="stroke-blue-500"
@@ -1111,7 +1192,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
         style={resolvedShapeStyle}
         onDoubleClick={() => {
           if (shapeType === 'portal') {
-            useDiagramStore.getState().setActiveCanvasId(id);
+            enterPortal(id);
           } else if (!locked) {
             startEditing();
           }
@@ -1127,18 +1208,18 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
               onBlur={handleBlur}
               onKeyDown={handleKeyDown}
               placeholder={shapeType === 'sticky' ? 'Sticky Note' : shapeType === 'portal' ? 'Portal' : shapeType === 'text' ? 'Text' : 'Rectangle'}
-              className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-hidden text-slate-800 dark:text-slate-200"
-              style={{ ...textStyle, textAlign: align || 'center' }}
-              rows={3}
+              className="nodrag w-full bg-transparent border-none outline-none resize-none overflow-y-auto text-slate-800 dark:text-slate-200"
+              style={{ ...textStyle, textAlign: align || 'center', maxHeight: '100%' }}
+              rows={Math.min(8, lineCount)}
             />
           ) : (
             <div 
               style={textStyle} 
-              className="select-none pointer-events-auto nodrag break-words w-full px-2 cursor-text"
+              className="select-none pointer-events-auto break-words w-full px-2"
               onDoubleClick={(e) => {
                 e.stopPropagation();
                 if (shapeType === 'portal') {
-                  useDiagramStore.getState().setActiveCanvasId(id);
+                  enterPortal(id);
                 } else if (!locked) {
                   startEditing();
                 }
@@ -1163,6 +1244,8 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
           {shapeData.ideaOrbits.map((idea, index) => {
             const delay = (index * 10) / (shapeData.ideaOrbits?.length || 1);
             const detachIdea = () => {
+              const state = useDiagramStore.getState();
+              if (locked || state.isLocked || state.presentationMode) return;
               const newOrbits = (shapeData.ideaOrbits || []).filter((_, i) => i !== index);
               updateNodeData(id, { ideaOrbits: newOrbits });
 

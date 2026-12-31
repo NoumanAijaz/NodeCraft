@@ -16,6 +16,7 @@ import {
 import { v4 as uuidv4 } from 'uuid';
 import type { ShapeNodeData, ShapeType, FileSystemFileHandle } from '../types/diagram';
 import { getDefaultNodeDimensions } from '../utils/diagram';
+import { getDefaultFillColor } from '../constants/colors';
 import { templates } from '../constants/templates';
 import { persist } from 'zustand/middleware';
 import { temporal } from 'zundo';
@@ -65,6 +66,109 @@ export function getAbsolutePosition(node: Node, allNodes: Node[]): { x: number; 
     current = parent;
   }
   return { x, y };
+}
+
+const NODE_STYLE_FIELDS = [
+  'color',
+  'borderColor',
+  'borderWidth',
+  'textColor',
+  'fontSize',
+  'fontFamily',
+  'bold',
+  'italic',
+  'align',
+  'opacity',
+] as const;
+
+const OPPOSITE_HANDLE_MAP: Record<string, string> = {
+  top: 'bottom',
+  bottom: 'top',
+  left: 'right',
+  right: 'left',
+};
+
+export function isPortalMatch(node: Node, activeCanvasId: string | null): boolean {
+  const portalId = (node.data as ShapeNodeData | undefined)?.portalId;
+  return activeCanvasId ? portalId === activeCanvasId : !portalId;
+}
+
+function extractNodeStyle(data: unknown): Partial<ShapeNodeData> {
+  const src = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  const captured: Record<string, unknown> = {};
+  for (const key of NODE_STYLE_FIELDS) {
+    if (src[key] !== undefined) {
+      captured[key] = src[key];
+    }
+  }
+  return captured as Partial<ShapeNodeData>;
+}
+
+function buildShapeNodeData(
+  shapeType: ShapeType,
+  portalId: string | undefined,
+  overrides?: Partial<ShapeNodeData>
+): ShapeNodeData {
+  return {
+    label: shapeType === 'text' ? 'Double click to edit' : shapeType === 'image' ? '' : shapeType === 'frame' ? 'Frame Area' : shapeType === 'card' ? 'New Task Card' : 'New Node',
+    shapeType,
+    color: getDefaultFillColor(shapeType),
+    borderColor: shapeType === 'sticky' ? '#eab308' : '#94a3b8',
+    borderWidth: shapeType === 'frame' ? 4 : 2,
+    fontSize: shapeType === 'frame' ? 18 : shapeType === 'sticker' ? undefined : 14,
+    align: shapeType === 'frame' ? 'left' : 'center',
+    bold: shapeType === 'frame',
+    status: shapeType === 'card' ? 'todo' : undefined,
+    assignee: shapeType === 'card' ? 'Unassigned' : shapeType === 'sticky' ? 'Anonymous' : undefined,
+    dueDate: shapeType === 'card' ? '' : undefined,
+    portalId,
+    ...overrides,
+  } as ShapeNodeData;
+}
+
+function applyEdgePatch(edge: Edge, patch: Partial<Edge>): Edge {
+  return {
+    ...edge,
+    ...patch,
+    data: patch.data !== undefined
+      ? { ...((edge.data as Record<string, unknown>) || {}), ...(patch.data as Record<string, unknown>) }
+      : edge.data,
+  };
+}
+
+function applyEdgeStylePatch(edge: Edge, stylePatch: Record<string, unknown>): Edge {
+  const updatedStyle = {
+    ...((edge.style as Record<string, unknown>) || {}),
+    ...stylePatch,
+  };
+  const strokeColor = typeof updatedStyle.stroke === 'string' ? updatedStyle.stroke : undefined;
+  const markerEnd = edge.markerEnd && typeof edge.markerEnd === 'object'
+    ? { ...edge.markerEnd, color: strokeColor || edge.markerEnd.color }
+    : edge.markerEnd;
+  const markerStart = edge.markerStart && typeof edge.markerStart === 'object'
+    ? { ...edge.markerStart, color: strokeColor || edge.markerStart.color }
+    : edge.markerStart;
+  return {
+    ...edge,
+    style: updatedStyle as Edge['style'],
+    markerEnd,
+    markerStart,
+  };
+}
+
+function firstPositiveFinite(values: unknown[], fallback: number): number {
+  for (const raw of values) {
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) return raw;
+  }
+  return fallback;
+}
+
+function getNodeWidth(n: Node): number {
+  return firstPositiveFinite([n.measured?.width, n.width, n.style?.width], 150);
+}
+
+function getNodeHeight(n: Node): number {
+  return firstPositiveFinite([n.measured?.height, n.height, n.style?.height], 50);
 }
 
 interface DiagramStore {
@@ -139,6 +243,17 @@ interface DiagramStore {
   setIsLocked: (locked: boolean) => void;
   lastSavedSnapshot: string | null;
   markSaved: (precomputedSnapshot?: string) => void;
+  copiedStyle: Partial<ShapeNodeData> | null;
+  recentColors: string[];
+  addRecentColor: (color: string) => void;
+  nudgeSelectedNodes: (dx: number, dy: number) => void;
+  addConnectedNodeAt: (sourceId: string, sourceHandleId: string | null, position: { x: number; y: number }, shapeType?: ShapeType) => string | null;
+  reverseEdges: (edgeIds: string[]) => void;
+  updateEdges: (edgeIds: string[], patch: Partial<Edge>) => void;
+  updateEdgesStyle: (edgeIds: string[], stylePatch: Record<string, unknown>) => void;
+  copyNodeStyle: (nodeId: string) => boolean;
+  pasteNodeStyle: (nodeIds: string[]) => number;
+  matchSelectedSize: (dimension: 'width' | 'height' | 'both') => void;
 }
 
 export function getDiagramData({
@@ -163,9 +278,73 @@ function flushPendingHistory() {
   save?.();
 }
 
+function runWithoutHistory(fn: () => void) {
+  const temporal = useDiagramStore.temporal.getState();
+  const wasTracking = temporal.isTracking;
+  if (wasTracking) temporal.pause();
+  try {
+    fn();
+  } finally {
+    if (wasTracking) temporal.resume();
+  }
+}
+
+/**
+ * Resolves the absolute (canvas) position of a node while honoring any
+ * updated absolute positions already computed in `absOverrides` for ancestor nodes.
+ */
+function getResolvedAbsolutePosition(
+  node: Node,
+  allNodes: Node[],
+  absOverrides: Map<string, { x: number; y: number }>
+): { x: number; y: number } {
+  const overridden = absOverrides.get(node.id);
+  if (overridden) return overridden;
+  let x = node.position.x;
+  let y = node.position.y;
+  let current = node;
+  const visited = new Set<string>([node.id]);
+  while (current.parentId) {
+    if (visited.has(current.parentId)) break;
+    visited.add(current.parentId);
+    const parentOverride = absOverrides.get(current.parentId);
+    if (parentOverride) {
+      x += parentOverride.x;
+      y += parentOverride.y;
+      break;
+    }
+    const parent = allNodes.find(n => n.id === current.parentId);
+    if (!parent) break;
+    x += parent.position.x;
+    y += parent.position.y;
+    current = parent;
+  }
+  return { x, y };
+}
+
+/**
+ * Converts a target absolute position into `node`'s local coordinate space,
+ * using updated ancestor positions from `absOverrides` if ancestors also moved.
+ */
+function toRelativePosition(
+  node: Node,
+  targetAbs: { x: number; y: number },
+  allNodes: Node[],
+  absOverrides: Map<string, { x: number; y: number }>
+): { x: number; y: number } {
+  if (!node.parentId) return { ...targetAbs };
+  const parent = allNodes.find(p => p.id === node.parentId);
+  if (!parent) return { ...targetAbs };
+  const parentAbs = getResolvedAbsolutePosition(parent, allNodes, absOverrides);
+  return {
+    x: targetAbs.x - parentAbs.x,
+    y: targetAbs.y - parentAbs.y,
+  };
+}
+
 export const useDiagramStore = create<DiagramStore>()(
-  temporal(
-    persist(
+  persist(
+    temporal(
       (set, get) => ({
       nodes: [
         {
@@ -214,8 +393,20 @@ export const useDiagramStore = create<DiagramStore>()(
       
       moveToPortal: (nodeIds: string[], portalId: string | null) => {
         const ids = new Set(nodeIds);
+        const nodes = get().nodes;
+        if (portalId) {
+          // Guard against creating a portalId cycle (self or descendant portal).
+          const byId = new Map(nodes.map((n) => [n.id, n]));
+          const visited = new Set<string>();
+          let cur: string | undefined = portalId;
+          while (cur) {
+            if (ids.has(cur) || visited.has(cur)) return;
+            visited.add(cur);
+            cur = (byId.get(cur)?.data as ShapeNodeData | undefined)?.portalId;
+          }
+        }
         set({
-          nodes: get().nodes.map(n => {
+          nodes: nodes.map(n => {
             if (ids.has(n.id)) {
               return { ...n, data: { ...n.data, portalId } };
             }
@@ -224,6 +415,8 @@ export const useDiagramStore = create<DiagramStore>()(
         });
       },
       clipboard: null,
+      copiedStyle: null,
+      recentColors: [],
       fileHandle: null,
       fileName: null,
       showHelpModal: false,
@@ -235,15 +428,33 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       onNodesChange: (changes: NodeChange[]) => {
-        set({
-          nodes: applyNodeChanges(changes, get().nodes),
-        });
+        const skipHistory = changes.every(
+          (c) => c.type === 'select' || (c.type === 'dimensions' && !c.setAttributes)
+        );
+        const apply = () => {
+          set({
+            nodes: applyNodeChanges(changes, get().nodes),
+          });
+        };
+        if (skipHistory) {
+          runWithoutHistory(apply);
+        } else {
+          apply();
+        }
       },
-      
+
       onEdgesChange: (changes: EdgeChange[]) => {
-        set({
-          edges: applyEdgeChanges(changes, get().edges),
-        });
+        const skipHistory = changes.every((c) => c.type === 'select');
+        const apply = () => {
+          set({
+            edges: applyEdgeChanges(changes, get().edges),
+          });
+        };
+        if (skipHistory) {
+          runWithoutHistory(apply);
+        } else {
+          apply();
+        }
       },
       
       onConnect: (connection: Connection) => {
@@ -300,21 +511,7 @@ export const useDiagramStore = create<DiagramStore>()(
           height: overrideHeight || defaultH,
           zIndex: shapeType === 'frame' ? -1 : 0,
           selected: true,
-          data: {
-            label: shapeType === 'text' ? 'Double click to edit' : shapeType === 'image' ? '' : shapeType === 'frame' ? 'Frame Area' : shapeType === 'card' ? 'New Task Card' : 'New Node',
-            shapeType,
-            color: shapeType === 'sticky' ? '#fef08a' : shapeType === 'frame' ? 'transparent' : '#ffffff',
-            borderColor: shapeType === 'sticky' ? '#eab308' : shapeType === 'frame' ? '#94a3b8' : '#94a3b8',
-            borderWidth: shapeType === 'frame' ? 4 : 2,
-            fontSize: shapeType === 'frame' ? 18 : shapeType === 'sticker' ? undefined : 14,
-            align: shapeType === 'frame' ? 'left' : 'center',
-            bold: shapeType === 'frame' ? true : false,
-            status: shapeType === 'card' ? 'todo' : undefined,
-            assignee: shapeType === 'card' ? 'Unassigned' : shapeType === 'sticky' ? 'Anonymous' : undefined,
-            dueDate: shapeType === 'card' ? '' : undefined,
-            portalId: get().activeCanvasId || undefined,
-            ...cleanDataOverrides,
-          } as ShapeNodeData,
+          data: buildShapeNodeData(shapeType, get().activeCanvasId || undefined, cleanDataOverrides),
         };
         
         const updatedNodes = get().nodes.map(n => ({ ...n, selected: false }));
@@ -349,47 +546,128 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       updateEdge: (edgeId: string, patch: Partial<Edge>) => {
-        set({
-          edges: get().edges.map((edge) => {
-            if (edge.id === edgeId) {
-              return {
-                ...edge,
-                ...patch,
-                data: patch.data !== undefined ? { ...((edge.data as Record<string, any>) || {}), ...patch.data } : edge.data,
-              };
-            }
-            return edge;
-          }),
+        get().updateEdges([edgeId], patch);
+      },
+
+      updateEdges: (edgeIds: string[], patch: Partial<Edge>) => {
+        if (!edgeIds || edgeIds.length === 0) return;
+        const ids = new Set(edgeIds);
+        let changed = false;
+        const nextEdges = get().edges.map((edge) => {
+          if (!ids.has(edge.id)) return edge;
+          changed = true;
+          return applyEdgePatch(edge, patch);
         });
+        if (changed) {
+          set({ edges: nextEdges });
+        }
       },
 
       updateEdgeStyle: (edgeId: string, style: Record<string, any>) => {
-        set({
-          edges: get().edges.map((edge) => {
-            if (edge.id === edgeId) {
-              const updatedStyle = {
-                ...(edge.style as Record<string, any> || {}),
-                ...style,
-              };
-              
-              // Synchronize marker colors with line color updates
-              const markerEnd = edge.markerEnd && typeof edge.markerEnd === 'object'
-                ? { ...edge.markerEnd, color: updatedStyle.stroke || (edge.markerEnd as any).color }
-                : edge.markerEnd;
-              const markerStart = edge.markerStart && typeof edge.markerStart === 'object'
-                ? { ...edge.markerStart, color: updatedStyle.stroke || (edge.markerStart as any).color }
-                : edge.markerStart;
+        get().updateEdgesStyle([edgeId], style);
+      },
 
-              return {
-                ...edge,
-                style: updatedStyle,
-                markerEnd,
-                markerStart
-              };
-            }
-            return edge;
-          }),
+      updateEdgesStyle: (edgeIds: string[], stylePatch: Record<string, unknown>) => {
+        if (!edgeIds || edgeIds.length === 0) return;
+        const ids = new Set(edgeIds);
+        let changed = false;
+        const nextEdges = get().edges.map((edge) => {
+          if (!ids.has(edge.id)) return edge;
+          changed = true;
+          return applyEdgeStylePatch(edge, stylePatch);
         });
+        if (changed) {
+          set({ edges: nextEdges });
+        }
+      },
+
+      reverseEdges: (edgeIds: string[]) => {
+        if (!edgeIds || edgeIds.length === 0) return;
+        const ids = new Set(edgeIds);
+        let changed = false;
+        const nextEdges = get().edges.map((edge) => {
+          if (!ids.has(edge.id)) return edge;
+          changed = true;
+          const prevData = edge.data as Record<string, unknown> | undefined;
+          let nextData = edge.data;
+          if (prevData && ('sourceRatio' in prevData || 'targetRatio' in prevData)) {
+            const rest = { ...prevData };
+            const oldSourceRatio = prevData.sourceRatio;
+            const oldTargetRatio = prevData.targetRatio;
+            if (oldTargetRatio !== undefined) {
+              rest.sourceRatio = oldTargetRatio;
+            } else {
+              delete rest.sourceRatio;
+            }
+            if (oldSourceRatio !== undefined) {
+              rest.targetRatio = oldSourceRatio;
+            } else {
+              delete rest.targetRatio;
+            }
+            nextData = rest;
+          }
+          return {
+            ...edge,
+            source: edge.target,
+            target: edge.source,
+            sourceHandle: edge.targetHandle,
+            targetHandle: edge.sourceHandle,
+            markerStart: edge.markerEnd,
+            markerEnd: edge.markerStart,
+            data: nextData,
+          };
+        });
+        if (changed) {
+          set({ edges: nextEdges });
+        }
+      },
+
+      addConnectedNodeAt: (
+        sourceId: string,
+        sourceHandleId: string | null,
+        position: { x: number; y: number },
+        shapeType: ShapeType = 'rectangle'
+      ) => {
+        if (get().isLocked) return null;
+        if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) return null;
+        const { nodes, edges } = get();
+        const sourceNode = nodes.find((n) => n.id === sourceId);
+        if (!sourceNode) return null;
+
+        const newId = uuidv4();
+        const { width, height } = getDefaultNodeDimensions(shapeType);
+        const sourcePortalId = (sourceNode.data as ShapeNodeData | undefined)?.portalId || undefined;
+        const targetHandle = sourceHandleId ? OPPOSITE_HANDLE_MAP[sourceHandleId] : undefined;
+
+        const newNode: Node = {
+          id: newId,
+          type: 'shape',
+          position,
+          width,
+          height,
+          zIndex: shapeType === 'frame' ? -1 : 0,
+          selected: true,
+          data: buildShapeNodeData(shapeType, sourcePortalId),
+        };
+
+        const newEdge: Edge = {
+          id: `e-${sourceId}-${newId}-${uuidv4()}`,
+          source: sourceId,
+          target: newId,
+          sourceHandle: sourceHandleId || undefined,
+          targetHandle,
+          type: 'default',
+          style: { strokeWidth: 2, stroke: '#94a3b8' },
+          markerEnd: { type: MarkerType.ArrowClosed, width: 20, height: 20, color: '#94a3b8' },
+        };
+
+        const deselectedNodes = nodes.map((n) => ({ ...n, selected: false }));
+        const deselectedEdges = edges.map((e) => ({ ...e, selected: false }));
+        set({
+          nodes: [...deselectedNodes, newNode],
+          edges: [...deselectedEdges, newEdge],
+        });
+        return newId;
       },
 
       addChildNode: (parentId: string) => {
@@ -414,7 +692,7 @@ export const useDiagramStore = create<DiagramStore>()(
           data: {
             label: shapeType === 'image' ? '' : 'Child Node',
             shapeType,
-            color: '#ffffff',
+            color: getDefaultFillColor(shapeType),
             borderColor: '#94a3b8',
             borderWidth: 2,
             fontSize: 14,
@@ -461,7 +739,7 @@ export const useDiagramStore = create<DiagramStore>()(
           data: {
             label: shapeType === 'image' ? '' : 'Sibling Node',
             shapeType,
-            color: '#ffffff',
+            color: getDefaultFillColor(shapeType),
             borderColor: '#94a3b8',
             borderWidth: 2,
             fontSize: 14,
@@ -491,12 +769,14 @@ export const useDiagramStore = create<DiagramStore>()(
         const targetIds = new Set(nodeIds);
         const { activeCanvasId, edges, nodes } = get();
 
-        // Cascade-delete child nodes if their parent group is deleted (fixed-point loop handles arbitrary depth and array ordering)
+        // Cascade-delete grouped children (parentId) and portal subcanvas nodes (portalId)
         let added = true;
         while (added) {
           added = false;
           nodes.forEach((n) => {
-            if (n.parentId && targetIds.has(n.parentId) && !targetIds.has(n.id)) {
+            if (targetIds.has(n.id)) return;
+            const portalId = (n.data as ShapeNodeData | undefined)?.portalId;
+            if ((n.parentId && targetIds.has(n.parentId)) || (portalId && targetIds.has(portalId))) {
               targetIds.add(n.id);
               added = true;
             }
@@ -583,10 +863,14 @@ export const useDiagramStore = create<DiagramStore>()(
 
 
       copySelection: () => {
-        const { nodes, edges } = get();
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, edges, activeCanvasId } = get();
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         const selectedNodeIds = new Set(selectedNodes.map(n => n.id));
-        const selectedEdges = edges.filter(e => e.selected || (selectedNodeIds.has(e.source) && selectedNodeIds.has(e.target)));
+        const visibleNodeIds = new Set(nodes.filter(n => isPortalMatch(n, activeCanvasId)).map(n => n.id));
+        const selectedEdges = edges.filter(
+          e => (e.selected && visibleNodeIds.has(e.source) && visibleNodeIds.has(e.target)) ||
+            (selectedNodeIds.has(e.source) && selectedNodeIds.has(e.target))
+        );
         
         if (selectedNodes.length > 0 || selectedEdges.length > 0) {
           // Deep-clone data so later edits to originals don't mutate the clipboard
@@ -674,6 +958,7 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       pasteImage: (imageUrl: string, position: { x: number; y: number }) => {
+        if (get().isLocked) return;
         const newId = uuidv4();
         const newNode: Node = {
           id: newId,
@@ -698,10 +983,9 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       duplicateSelectedNodes: () => {
-        const { nodes, edges } = get();
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, edges, activeCanvasId } = get();
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         if (selectedNodes.length === 0) return;
-        const activeCanvasId = get().activeCanvasId;
 
         const idMap = new Map<string, string>();
         const offset = 30;
@@ -748,13 +1032,122 @@ export const useDiagramStore = create<DiagramStore>()(
 
         set({
           nodes: [...nodes.map(n => ({ ...n, selected: false })), ...newNodes],
-          edges: [...edges, ...newEdges],
+          edges: [...edges.map(e => ({ ...e, selected: false })), ...newEdges],
         });
       },
 
+      nudgeSelectedNodes: (dx: number, dy: number) => {
+        if (get().isLocked || !Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return;
+        const { nodes, activeCanvasId } = get();
+        const byId = new Map(nodes.map((n) => [n.id, n]));
+        const movableSelectedIds = new Set(
+          nodes
+            .filter(
+              (n) =>
+                n.selected &&
+                isPortalMatch(n, activeCanvasId) &&
+                !(n.data as ShapeNodeData | undefined)?.locked
+            )
+            .map((n) => n.id)
+        );
+        if (movableSelectedIds.size === 0) return;
+
+        // Skip children whose ancestor is also moving so grouped selections don't double-move.
+        const hasSelectedMovingAncestor = (node: Node): boolean => {
+          let current: Node | undefined = node;
+          const visited = new Set<string>([node.id]);
+          while (current?.parentId) {
+            if (visited.has(current.parentId)) break;
+            visited.add(current.parentId);
+            if (movableSelectedIds.has(current.parentId)) return true;
+            current = byId.get(current.parentId);
+          }
+          return false;
+        };
+
+        let moved = false;
+        const nextNodes = nodes.map((n) => {
+          if (!movableSelectedIds.has(n.id) || hasSelectedMovingAncestor(n)) return n;
+          if (!Number.isFinite(n.position.x) || !Number.isFinite(n.position.y)) return n;
+          moved = true;
+          return {
+            ...n,
+            position: {
+              x: n.position.x + dx,
+              y: n.position.y + dy,
+            },
+          };
+        });
+        if (moved) {
+          set({ nodes: nextNodes });
+        }
+      },
+
+      matchSelectedSize: (dimension: 'width' | 'height' | 'both') => {
+        if (get().isLocked) return;
+        const { nodes, activeCanvasId } = get();
+        const selectedActive = nodes.filter((n) => n.selected && isPortalMatch(n, activeCanvasId));
+        if (selectedActive.length < 2) return;
+
+        const reference = selectedActive[0];
+        const refWidth = getNodeWidth(reference);
+        const refHeight = getNodeHeight(reference);
+        const updateW = dimension === 'width' || dimension === 'both';
+        const updateH = dimension === 'height' || dimension === 'both';
+        const targetIds = new Set(
+          selectedActive
+            .filter((n) => !(n.data as ShapeNodeData | undefined)?.locked)
+            .map((n) => n.id)
+        );
+        if (targetIds.size === 0) return;
+
+        let changed = false;
+        const nextNodes = nodes.map((n) => {
+          if (!targetIds.has(n.id)) return n;
+          const nextW = updateW ? refWidth : n.width;
+          const nextH = updateH ? refHeight : n.height;
+          const styleChanged =
+            !!n.style &&
+            ((updateW && n.style.width !== refWidth) || (updateH && n.style.height !== refHeight));
+          const measuredChanged =
+            !!n.measured &&
+            ((updateW && n.measured.width !== refWidth) || (updateH && n.measured.height !== refHeight));
+          if (n.width === nextW && n.height === nextH && !styleChanged && !measuredChanged) {
+            return n;
+          }
+          changed = true;
+          return {
+            ...n,
+            width: nextW,
+            height: nextH,
+            ...(n.style
+              ? {
+                  style: {
+                    ...n.style,
+                    ...(updateW ? { width: refWidth } : {}),
+                    ...(updateH ? { height: refHeight } : {}),
+                  },
+                }
+              : {}),
+            ...(n.measured
+              ? {
+                  measured: {
+                    ...n.measured,
+                    ...(updateW ? { width: refWidth } : {}),
+                    ...(updateH ? { height: refHeight } : {}),
+                  },
+                }
+              : {}),
+          };
+        });
+        if (changed) {
+          set({ nodes: nextNodes });
+        }
+      },
+
       alignSelectedNodes: (alignment) => {
-        const { nodes } = get();
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, activeCanvasId } = get();
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         if (selectedNodes.length < 2) return;
         if (selectedNodes.some(n => !Number.isFinite(n.position.x) || !Number.isFinite(n.position.y))) return;
 
@@ -764,65 +1157,56 @@ export const useDiagramStore = create<DiagramStore>()(
         });
 
         const absPositions = new Map<string, {x: number, y: number}>();
-        selectedNodes.forEach(sn => {
-          absPositions.set(sn.id, getAbsolutePosition(sn, nodes));
+        for (const sn of selectedNodes) {
+          const abs = getAbsolutePosition(sn, nodes);
+          if (!Number.isFinite(abs.x) || !Number.isFinite(abs.y)) return;
+          absPositions.set(sn.id, abs);
+        }
+
+        const minX = Math.min(...selectedNodes.map(sn => absPositions.get(sn.id)!.x));
+        const maxRight = Math.max(...selectedNodes.map(sn => absPositions.get(sn.id)!.x + getDims(sn).w));
+        const avgCenter = selectedNodes.reduce((sum, sn) => sum + absPositions.get(sn.id)!.x + getDims(sn).w / 2, 0) / selectedNodes.length;
+        const minY = Math.min(...selectedNodes.map(sn => absPositions.get(sn.id)!.y));
+        const maxBottom = Math.max(...selectedNodes.map(sn => absPositions.get(sn.id)!.y + getDims(sn).h));
+        const avgMiddle = selectedNodes.reduce((sum, sn) => sum + absPositions.get(sn.id)!.y + getDims(sn).h / 2, 0) / selectedNodes.length;
+
+        const newAbsPositions = new Map<string, { x: number; y: number }>();
+        selectedNodes.forEach(n => {
+          const absPos = absPositions.get(n.id)!;
+          const newAbsPos = { ...absPos };
+          const dims = getDims(n);
+          if (alignment === 'left') newAbsPos.x = minX;
+          else if (alignment === 'right') newAbsPos.x = maxRight - dims.w;
+          else if (alignment === 'center') newAbsPos.x = avgCenter - dims.w / 2;
+          else if (alignment === 'top') newAbsPos.y = minY;
+          else if (alignment === 'bottom') newAbsPos.y = maxBottom - dims.h;
+          else if (alignment === 'middle') newAbsPos.y = avgMiddle - dims.h / 2;
+          newAbsPositions.set(n.id, newAbsPos);
         });
 
         const updatedNodes = nodes.map(n => {
-          if (!n.selected) return n;
-          
-          let absPos = absPositions.get(n.id)!;
-          let newAbsPos = { ...absPos };
-          
-          if (alignment === 'left') {
-            const minX = Math.min(...selectedNodes.map(sn => absPositions.get(sn.id)!.x));
-            newAbsPos.x = minX;
-          } else if (alignment === 'right') {
-            const maxRight = Math.max(...selectedNodes.map(sn => absPositions.get(sn.id)!.x + getDims(sn).w));
-            newAbsPos.x = maxRight - getDims(n).w;
-          } else if (alignment === 'center') {
-            const centers = selectedNodes.map(sn => absPositions.get(sn.id)!.x + getDims(sn).w / 2);
-            const avgCenter = centers.reduce((sum, c) => sum + c, 0) / selectedNodes.length;
-            newAbsPos.x = avgCenter - getDims(n).w / 2;
-          } else if (alignment === 'top') {
-            const minY = Math.min(...selectedNodes.map(sn => absPositions.get(sn.id)!.y));
-            newAbsPos.y = minY;
-          } else if (alignment === 'bottom') {
-            const maxBottom = Math.max(...selectedNodes.map(sn => absPositions.get(sn.id)!.y + getDims(sn).h));
-            newAbsPos.y = maxBottom - getDims(n).h;
-          } else if (alignment === 'middle') {
-            const middles = selectedNodes.map(sn => absPositions.get(sn.id)!.y + getDims(sn).h / 2);
-            const avgMiddle = middles.reduce((sum, m) => sum + m, 0) / selectedNodes.length;
-            newAbsPos.y = avgMiddle - getDims(n).h / 2;
-          }
-          
-          let newRelPos = { ...newAbsPos };
-          if (n.parentId) {
-            const parent = nodes.find(p => p.id === n.parentId);
-            if (parent) {
-               const parentAbs = getAbsolutePosition(parent, nodes);
-               newRelPos.x -= parentAbs.x;
-               newRelPos.y -= parentAbs.y;
-            }
-          }
-          
-          return { ...n, position: newRelPos };
+          const newAbsPos = newAbsPositions.get(n.id);
+          if (!newAbsPos) return n;
+          return {
+            ...n,
+            position: toRelativePosition(n, newAbsPos, nodes, newAbsPositions),
+          };
         });
 
         set({ nodes: updatedNodes });
       },
 
       groupNodes: () => {
-        const { nodes } = get();
-        // Allow grouping any selected nodes
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, activeCanvasId } = get();
+        // Allow grouping any selected nodes on the active canvas
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         if (selectedNodes.length < 2) return;
         if (selectedNodes.some(n => !Number.isFinite(n.position.x) || !Number.isFinite(n.position.y))) return;
 
         const padding = 20;
         let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 
-        selectedNodes.forEach(n => {
+        for (const n of selectedNodes) {
           const w = n.measured?.width ?? n.width ?? 150;
           const h = n.measured?.height ?? n.height ?? 50;
           if (!Number.isFinite(w) || !Number.isFinite(h)) return;
@@ -832,7 +1216,7 @@ export const useDiagramStore = create<DiagramStore>()(
           if (absPos.y < minY) minY = absPos.y;
           if (absPos.x + w > maxX) maxX = absPos.x + w;
           if (absPos.y + h > maxY) maxY = absPos.y + h;
-        });
+        }
         if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) return;
 
         const groupId = `group-${uuidv4()}`;
@@ -914,99 +1298,115 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       layoutDiagram: () => {
-        const { nodes, edges } = get();
+        const { nodes, edges, activeCanvasId } = get();
         if (nodes.length === 0) return;
 
-        // 1. Identify parent-child relationships from edges.
-        // Grouped children are frozen in place by layoutNode, so edges touching
-        // them are excluded here — otherwise getSubtreeHeight would reserve gaps
-        // for subtrees that never move, pushing siblings far apart.
-        const nodeById = new Map(nodes.map(n => [n.id, n]));
-        const childrenMap = new Map<string, string[]>();
-        const parentMap = new Map<string, string>();
+        // Scope layout to top-level nodes on the active canvas (grouped children
+        // stay fixed relative to their parent, and hidden portals are untouched).
+        const isOnActiveCanvas = (n: Node) => {
+          const pId = (n.data as ShapeNodeData | undefined)?.portalId;
+          return activeCanvasId ? pId === activeCanvasId : !pId;
+        };
+        const activeTopNodes = nodes.filter((node) => !node.parentId && isOnActiveCanvas(node));
+        if (activeTopNodes.length === 0) return;
+
+        const activeTopIds = new Set(activeTopNodes.map((n) => n.id));
+        const rawChildrenMap = new Map<string, string[]>();
+        const hasIncoming = new Set<string>();
         edges.forEach((edge) => {
-          const s = nodeById.get(edge.source);
-          const t = nodeById.get(edge.target);
-          if (!s || !t || s.parentId || t.parentId) return;
-          if (!childrenMap.has(edge.source)) {
-            childrenMap.set(edge.source, []);
+          if (edge.source === edge.target) return;
+          if (!activeTopIds.has(edge.source) || !activeTopIds.has(edge.target)) return;
+          const list = rawChildrenMap.get(edge.source) ?? [];
+          if (!list.includes(edge.target)) {
+            list.push(edge.target);
+            rawChildrenMap.set(edge.source, list);
           }
-          childrenMap.get(edge.source)!.push(edge.target);
-          parentMap.set(edge.target, edge.source);
+          hasIncoming.add(edge.target);
         });
 
-        // 2. Find root nodes (nodes with no incoming connections and not inside a parent group).
-        // Grouped children are skipped by layoutNode, so excluding them from rootNodes prevents
-        // their heights from inflating rootY and creating large empty gaps between root trees.
-        let rootNodes = nodes.filter((node) => !node.parentId && !parentMap.has(node.id));
-        // Fallback: if all top-level nodes have incoming edges (cyclic graph), pick the first as root
-        if (rootNodes.length === 0 && nodes.length > 0) {
-          const topNodes = nodes.filter(n => !n.parentId);
-          rootNodes = topNodes.length > 0 ? [topNodes[0]] : [nodes[0]];
+        // Build an acyclic spanning forest so diamonds, parallel edges, and
+        // disconnected cyclic components are all laid out exactly once.
+        const rootNodes: Node[] = activeTopNodes.filter((node) => !hasIncoming.has(node.id));
+        const childrenMap = new Map<string, string[]>();
+        const claimed = new Set<string>(rootNodes.map((n) => n.id));
+
+        const buildSpanningTree = (nodeId: string) => {
+          const children: string[] = [];
+          for (const childId of rawChildrenMap.get(nodeId) || []) {
+            if (!claimed.has(childId)) {
+              claimed.add(childId);
+              children.push(childId);
+            }
+          }
+          if (children.length > 0) {
+            childrenMap.set(nodeId, children);
+            children.forEach(buildSpanningTree);
+          }
+        };
+
+        rootNodes.forEach((r) => buildSpanningTree(r.id));
+        for (const n of activeTopNodes) {
+          if (!claimed.has(n.id)) {
+            claimed.add(n.id);
+            rootNodes.push(n);
+            buildSpanningTree(n.id);
+          }
         }
 
         // 3. Subtree height calculation
         const subtreeHeight = new Map<string, number>();
         const nodeHeightMap = new Map<string, number>();
-        
-        nodes.forEach(n => {
+
+        activeTopNodes.forEach(n => {
           const h = n.measured?.height ?? n.height ?? 80;
           nodeHeightMap.set(n.id, Number.isFinite(h) ? h : 80);
         });
 
-        const getSubtreeHeight = (nodeId: string, visited: Set<string> = new Set()): number => {
+        const getSubtreeHeight = (nodeId: string): number => {
           if (subtreeHeight.has(nodeId)) return subtreeHeight.get(nodeId)!;
-          if (visited.has(nodeId)) return nodeHeightMap.get(nodeId) || 80; // cycle guard
-          visited.add(nodeId);
-          
           const children = childrenMap.get(nodeId) || [];
-          if (children.length === 0) {
-            const h = nodeHeightMap.get(nodeId) || 80;
-            subtreeHeight.set(nodeId, h);
-            return h;
-          }
-          const childrenHeight = children.reduce((sum, childId) => sum + getSubtreeHeight(childId, new Set(visited)), 0) + (children.length - 1) * 40;
           const selfHeight = nodeHeightMap.get(nodeId) || 80;
+          if (children.length === 0) {
+            subtreeHeight.set(nodeId, selfHeight);
+            return selfHeight;
+          }
+          const childrenHeight = children.reduce((sum, childId) => sum + getSubtreeHeight(childId), 0) + (children.length - 1) * 40;
           const totalHeight = Math.max(selfHeight, childrenHeight);
           subtreeHeight.set(nodeId, totalHeight);
           return totalHeight;
         };
 
-        // Pre-calculate heights
         rootNodes.forEach(root => getSubtreeHeight(root.id));
 
         // 4. Position nodes recursively
         const updatedNodes = [...nodes];
-        
-        const layoutNode = (nodeId: string, x: number, yCenter: number, visited: Set<string> = new Set()) => {
-          if (visited.has(nodeId)) return; // cycle guard
-          visited.add(nodeId);
-          
-          const nodeIdx = updatedNodes.findIndex(n => n.id === nodeId);
-          if (nodeIdx === -1) return;
-          
+        const nodeIndexById = new Map(updatedNodes.map((n, idx) => [n.id, idx]));
+
+        const layoutNode = (nodeId: string, x: number, yCenter: number) => {
+          const nodeIdx = nodeIndexById.get(nodeId);
+          if (nodeIdx === undefined) return;
+
           const node = updatedNodes[nodeIdx];
-          // Skip grouped children — their position is relative to parent
           if (node.parentId) return;
           const w = node.measured?.width ?? node.width ?? 160;
           const h = node.measured?.height ?? node.height ?? 80;
           if (!Number.isFinite(w) || !Number.isFinite(h) || !Number.isFinite(x) || !Number.isFinite(yCenter)) return;
-          
+
           updatedNodes[nodeIdx] = {
             ...node,
             position: { x, y: yCenter - h / 2 }
           };
-          
+
           const children = childrenMap.get(nodeId) || [];
           if (children.length === 0) return;
-          
+
           const totalSubtreeH = getSubtreeHeight(nodeId);
           let startY = yCenter - totalSubtreeH / 2;
-          
+
           children.forEach((childId) => {
             const childH = getSubtreeHeight(childId);
             const childCenterY = startY + childH / 2;
-            layoutNode(childId, x + w + 100, childCenterY, new Set(visited));
+            layoutNode(childId, x + w + 100, childCenterY);
             startY += childH + 40; // 40px spacing between siblings
           });
         };
@@ -1047,7 +1447,7 @@ export const useDiagramStore = create<DiagramStore>()(
             data: {
               label: n.label,
               shapeType: n.shapeType,
-              color: n.color || (n.shapeType === 'sticky' ? '#fef08a' : '#ffffff'),
+              color: n.color || getDefaultFillColor(n.shapeType),
               borderColor: n.borderColor || (n.shapeType === 'sticky' ? '#eab308' : '#94a3b8'),
               borderWidth: n.borderWidth || 2,
               fontSize: n.fontSize || 14,
@@ -1092,11 +1492,18 @@ export const useDiagramStore = create<DiagramStore>()(
         set({
           nodes: newNodes,
           edges: newEdges,
+          activeCanvasId: null,
+          activeFilterTag: null,
+          isLocked: false,
+          presentationMode: false,
+          isAnimatingLayout: false,
+          zoom: 1,
           fileHandle: null,
           fileName: null,
           canvasColor: null,
           boardNotes: '',
-          gridType: 'dots'
+          gridType: 'dots',
+          lastSavedSnapshot: null,
         });
         useDiagramStore.temporal.getState().clear();
       },
@@ -1197,8 +1604,8 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       distributeSelectedNodes: (direction) => {
-        const { nodes } = get();
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, activeCanvasId } = get();
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         if (selectedNodes.length < 3) return;
         if (selectedNodes.some(n => !Number.isFinite(n.position.x) || !Number.isFinite(n.position.y))) return;
 
@@ -1208,9 +1615,13 @@ export const useDiagramStore = create<DiagramStore>()(
         });
 
         const absPositions = new Map<string, {x: number, y: number}>();
-        selectedNodes.forEach(sn => {
-          absPositions.set(sn.id, getAbsolutePosition(sn, nodes));
-        });
+        for (const sn of selectedNodes) {
+          const abs = getAbsolutePosition(sn, nodes);
+          if (!Number.isFinite(abs.x) || !Number.isFinite(abs.y)) return;
+          absPositions.set(sn.id, abs);
+        }
+
+        const newAbsPositions = new Map<string, { x: number; y: number }>();
 
         if (direction === 'horizontal') {
           const sorted = [...selectedNodes].sort((a, b) => absPositions.get(a.id)!.x - absPositions.get(b.id)!.x);
@@ -1218,149 +1629,136 @@ export const useDiagramStore = create<DiagramStore>()(
           const last = sorted[sorted.length - 1];
           const firstAbs = absPositions.get(first.id)!.x;
           const lastAbs = absPositions.get(last.id)!.x;
-          
-          // Gap based on right-edge of first   left-edge of last, minus total node widths
+
+          // Gap based on right-edge of first -> left-edge of last, minus total node widths
           const totalWidths = sorted.reduce((sum, n) => sum + getDims(n).w, 0);
           const rawAvailable = (lastAbs + getDims(last).w) - firstAbs - totalWidths;
           const availableSpace = Math.max(0, rawAvailable);
           const gapSize = sorted.length > 1 ? availableSpace / (sorted.length - 1) : 0;
 
-          const updatedNodes = nodes.map(n => {
-            if (!n.selected) return n;
-            const index = sorted.findIndex(sn => sn.id === n.id);
-            // Compute x: cumulative left-edge based on prior node widths + gaps
-            let xPos = firstAbs;
-            for (let i = 0; i < index; i++) {
-              xPos += getDims(sorted[i]).w + gapSize;
-            }
-            
-            let newRelPos = { ...n.position, x: xPos };
-            if (n.parentId) {
-              const parent = nodes.find(p => p.id === n.parentId);
-              if (parent) {
-                 const parentAbs = getAbsolutePosition(parent, nodes);
-                 newRelPos.x -= parentAbs.x;
-                 // y is unaffected, but we need to compute its relative from its own absolute if we touched it, but we only touched x
-                 newRelPos.y = absPositions.get(n.id)!.y - parentAbs.y;
-              }
-            } else {
-               newRelPos.y = absPositions.get(n.id)!.y;
-            }
-            
-            return {
-              ...n,
-              position: newRelPos
-            };
+          let xPos = firstAbs;
+          sorted.forEach((sn) => {
+            newAbsPositions.set(sn.id, { x: xPos, y: absPositions.get(sn.id)!.y });
+            xPos += getDims(sn).w + gapSize;
           });
-          set({ nodes: updatedNodes });
         } else {
           const sorted = [...selectedNodes].sort((a, b) => absPositions.get(a.id)!.y - absPositions.get(b.id)!.y);
           const first = sorted[0];
           const last = sorted[sorted.length - 1];
           const firstAbs = absPositions.get(first.id)!.y;
           const lastAbs = absPositions.get(last.id)!.y;
-          
+
           const totalHeights = sorted.reduce((sum, n) => sum + getDims(n).h, 0);
           const rawAvailable = (lastAbs + getDims(last).h) - firstAbs - totalHeights;
           const availableSpace = Math.max(0, rawAvailable);
           const gapSize = sorted.length > 1 ? availableSpace / (sorted.length - 1) : 0;
 
-          const updatedNodes = nodes.map(n => {
-            if (!n.selected) return n;
-            const index = sorted.findIndex(sn => sn.id === n.id);
-            let yPos = firstAbs;
-            for (let i = 0; i < index; i++) {
-              yPos += getDims(sorted[i]).h + gapSize;
-            }
-            
-            let newRelPos = { ...n.position, y: yPos };
-            if (n.parentId) {
-              const parent = nodes.find(p => p.id === n.parentId);
-              if (parent) {
-                 const parentAbs = getAbsolutePosition(parent, nodes);
-                 newRelPos.y -= parentAbs.y;
-                 newRelPos.x = absPositions.get(n.id)!.x - parentAbs.x;
-              }
-            } else {
-               newRelPos.x = absPositions.get(n.id)!.x;
-            }
-            
-            return {
-              ...n,
-              position: newRelPos
-            };
+          let yPos = firstAbs;
+          sorted.forEach((sn) => {
+            newAbsPositions.set(sn.id, { x: absPositions.get(sn.id)!.x, y: yPos });
+            yPos += getDims(sn).h + gapSize;
           });
-          set({ nodes: updatedNodes });
         }
+
+        const updatedNodes = nodes.map(n => {
+          const newAbsPos = newAbsPositions.get(n.id);
+          if (!newAbsPos) return n;
+          return {
+            ...n,
+            position: toRelativePosition(n, newAbsPos, nodes, newAbsPositions),
+          };
+        });
+        set({ nodes: updatedNodes });
       },
 
       arrangeSelectedNodesAsTree: () => {
-        const { nodes, edges } = get();
-        const selectedNodes = nodes.filter(n => n.selected);
+        const { nodes, edges, activeCanvasId } = get();
+        const selectedNodes = nodes.filter(n => n.selected && isPortalMatch(n, activeCanvasId));
         if (selectedNodes.length === 0) return;
 
         const selectedIds = new Set(selectedNodes.map(n => n.id));
-        const selectedEdges = edges.filter(e => selectedIds.has(e.source) && selectedIds.has(e.target));
-        
-        const parentMap = new Map<string, string>();
-        const childrenMap = new Map<string, string[]>();
+        const selectedEdges = edges.filter(
+          e => e.source !== e.target && selectedIds.has(e.source) && selectedIds.has(e.target)
+        );
+
+        const hasIncoming = new Set<string>();
+        const rawChildrenMap = new Map<string, string[]>();
         selectedEdges.forEach(e => {
-          parentMap.set(e.target, e.source);
-          if (!childrenMap.has(e.source)) childrenMap.set(e.source, []);
-          childrenMap.get(e.source)!.push(e.target);
+          hasIncoming.add(e.target);
+          const list = rawChildrenMap.get(e.source) ?? [];
+          if (!list.includes(e.target)) {
+            list.push(e.target);
+            rawChildrenMap.set(e.source, list);
+          }
         });
 
-        const roots = selectedNodes.filter(n => !parentMap.has(n.id));
-        if (roots.length === 0 && selectedNodes.length > 0) {
-          roots.push(selectedNodes[0]);
+        // Build an acyclic spanning forest so cycles, diamonds, and disconnected
+        // cyclic components cannot corrupt ancestor positions or get skipped.
+        const roots = selectedNodes.filter(n => !hasIncoming.has(n.id));
+        const childrenMap = new Map<string, string[]>();
+        const claimed = new Set<string>(roots.map(r => r.id));
+
+        const buildSpanningTree = (nodeId: string) => {
+          const children: string[] = [];
+          for (const childId of rawChildrenMap.get(nodeId) || []) {
+            if (!claimed.has(childId)) {
+              claimed.add(childId);
+              children.push(childId);
+            }
+          }
+          if (children.length > 0) {
+            childrenMap.set(nodeId, children);
+            children.forEach(buildSpanningTree);
+          }
+        };
+
+        roots.forEach(r => buildSpanningTree(r.id));
+        for (const n of selectedNodes) {
+          if (!claimed.has(n.id)) {
+            claimed.add(n.id);
+            roots.push(n);
+            buildSpanningTree(n.id);
+          }
         }
 
         const rootAbs = getAbsolutePosition(roots[0], nodes);
+        if (!Number.isFinite(rootAbs.x) || !Number.isFinite(rootAbs.y)) return;
         const startX = rootAbs.x;
         const startY = rootAbs.y;
         const updatedPositions = new Map<string, { x: number; y: number }>();
 
-        const offsetSubtree = (nodeId: string, dx: number, visited: Set<string>) => {
-          if (visited.has(nodeId)) return;
-          visited.add(nodeId);
+        const offsetSubtree = (nodeId: string, dx: number) => {
           const children = childrenMap.get(nodeId) || [];
           children.forEach(c => {
             const pos = updatedPositions.get(c);
             if (pos) {
               updatedPositions.set(c, { x: pos.x + dx, y: pos.y });
-              offsetSubtree(c, dx, visited);
+              offsetSubtree(c, dx);
             }
           });
         };
 
-        const layoutSubtree = (nodeId: string, x: number, y: number, visited: Set<string> = new Set()): number => {
-          // Cycle guard — bail if we've already visited this node in this pass
-          if (visited.has(nodeId)) return 0;
-          visited.add(nodeId);
-
+        const layoutSubtree = (nodeId: string, x: number, y: number): number => {
           updatedPositions.set(nodeId, { x, y });
           const children = childrenMap.get(nodeId) || [];
           if (children.length === 0) return 180;
 
           let totalWidth = 0;
-          const childWidths: number[] = [];
-          children.forEach(c => {
-            if (visited.has(c)) return; // skip cycles
-            const w = layoutSubtree(c, 0, y + 150, new Set(visited));
-            childWidths.push(w);
+          const childWidths = children.map(c => {
+            const w = layoutSubtree(c, 0, y + 150);
             totalWidth += w;
+            return w;
           });
 
           let curX = x - totalWidth / 2;
           children.forEach((c, idx) => {
-            if (visited.has(c) && !updatedPositions.has(c)) return;
             const childW = childWidths[idx] || 180;
             const targetX = curX + childW / 2;
             const pos = updatedPositions.get(c);
             if (pos) {
               const dx = targetX - pos.x;
               updatedPositions.set(c, { x: targetX, y: pos.y });
-              offsetSubtree(c, dx, new Set());
+              offsetSubtree(c, dx);
             }
             curX += childW;
           });
@@ -1368,31 +1766,27 @@ export const useDiagramStore = create<DiagramStore>()(
           return totalWidth;
         };
 
+        const getTreeWidth = (nodeId: string): number => {
+          const children = childrenMap.get(nodeId) || [];
+          if (children.length === 0) return 180;
+          return children.reduce((sum, c) => sum + getTreeWidth(c), 0);
+        };
+        const rootWidths = roots.map((r) => getTreeWidth(r.id));
         let currentRootX = startX;
-        roots.forEach(r => {
+        roots.forEach((r, idx) => {
           const subtreeW = layoutSubtree(r.id, currentRootX, startY);
-          // Use the actual subtree width (with padding) so multiple roots don't overlap
-          currentRootX += Math.max(400, subtreeW + 100);
+          const nextW = rootWidths[idx + 1] ?? 0;
+          // Preserve 400px minimum pitch and clear adjacent wide subtrees
+          currentRootX += Math.max(400, subtreeW / 2 + nextW / 2 + 100);
         });
 
         const updatedNodes = nodes.map(n => {
-          if (updatedPositions.has(n.id)) {
-            const absPos = updatedPositions.get(n.id)!;
-            let relPos = { ...absPos };
-            if (n.parentId) {
-              const parent = nodes.find(p => p.id === n.parentId);
-              if (parent) {
-                const parentAbs = getAbsolutePosition(parent, nodes);
-                relPos.x -= parentAbs.x;
-                relPos.y -= parentAbs.y;
-              }
-            }
-            return {
-              ...n,
-              position: relPos
-            };
-          }
-          return n;
+          const absPos = updatedPositions.get(n.id);
+          if (!absPos) return n;
+          return {
+            ...n,
+            position: toRelativePosition(n, absPos, nodes, updatedPositions),
+          };
         });
 
         set({ nodes: updatedNodes });
@@ -1402,67 +1796,119 @@ export const useDiagramStore = create<DiagramStore>()(
       },
 
       selectNode: (nodeId) => {
-        set({
-          nodes: get().nodes.map(n => ({ ...n, selected: nodeId ? n.id === nodeId : false })),
+        runWithoutHistory(() => {
+          set({
+            nodes: get().nodes.map(n => ({ ...n, selected: nodeId ? n.id === nodeId : false })),
+          });
         });
-      }
+      },
+
+      addRecentColor: (color: string) => {
+        const trimmed = typeof color === 'string' ? color.trim() : '';
+        if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed)) return;
+        const lower = trimmed.toLowerCase();
+        runWithoutHistory(() => {
+          const existing = Array.isArray(get().recentColors) ? get().recentColors : [];
+          const next = [trimmed, ...existing.filter((c) => typeof c === 'string' && c.toLowerCase() !== lower)].slice(0, 6);
+          set({ recentColors: next });
+        });
+      },
+
+      copyNodeStyle: (nodeId: string) => {
+        const target = get().nodes.find((n) => n.id === nodeId);
+        if (!target) return false;
+        const captured = extractNodeStyle(target.data);
+        runWithoutHistory(() => {
+          set({ copiedStyle: captured });
+        });
+        return true;
+      },
+
+      pasteNodeStyle: (nodeIds: string[]) => {
+        if (get().isLocked || !nodeIds || nodeIds.length === 0) return 0;
+        const { copiedStyle, nodes } = get();
+        if (!copiedStyle) return 0;
+        const safeStylePatch = extractNodeStyle(copiedStyle);
+        if (Object.keys(safeStylePatch).length === 0) return 0;
+
+        const targetIds = new Set(nodeIds);
+        let updatedCount = 0;
+        const nextNodes = nodes.map((node) => {
+          if (!targetIds.has(node.id)) return node;
+          const nodeData = node.data as ShapeNodeData | undefined;
+          if (nodeData?.locked) return node;
+          updatedCount++;
+          return {
+            ...node,
+            data: {
+              ...nodeData,
+              ...safeStylePatch,
+            },
+          };
+        });
+        if (updatedCount > 0) {
+          set({ nodes: nextNodes });
+        }
+        return updatedCount;
+      },
     }),
     {
-      name: 'nodecraft-storage',
-      partialize: (state) => {
-        // Exclude ALL transient UI/session state — only persist document + settings.
-        // If you forget to exclude something here, the app can reload trapped in
-        // presentation mode, locked canvas, or a now-deleted portal.
-        const {
-          fileHandle: _fileHandle,
-          fileName: _fileName,
-          projectId: _projectId,
-          projectName: _projectName,
-          clipboard: _clipboard,
-          reactFlowInstance: _reactFlowInstance,
-          showHelpModal: _showHelpModal,
-          isAnimatingLayout: _isAnimatingLayout,
-          zoom: _zoom,
-          activeCanvasId: _activeCanvasId,
-          isLocked: _isLocked,
-          presentationMode: _presentationMode,
-          activeFilterTag: _activeFilterTag,
-          lastSavedSnapshot: _lastSavedSnapshot,
-          ...rest
-        } = state;
-        return rest;
+      partialize: (state) => ({ nodes: state.nodes, edges: state.edges }),
+      equality: (before, after) => before.nodes === after.nodes && before.edges === after.edges,
+      limit: 100,
+      wrapTemporal: (initialize) => (...args) => {
+        const history = initialize(...args);
+        return {
+          ...history,
+          clear: () => {
+            cancelPendingHistory();
+            history.clear();
+          },
+          undo: (steps) => {
+            flushPendingHistory();
+            history.undo(steps);
+          },
+          redo: (steps) => {
+            flushPendingHistory();
+            history.redo(steps);
+          },
+        };
+      },
+      handleSet: (handleSet) => {
+        return (state) => {
+          // An undo step should restore the state from before the entire burst.
+          pendingHistory ??= () => handleSet(state);
+          clearTimeout(historyTimer);
+          historyTimer = setTimeout(flushPendingHistory, 250);
+        };
       }
     }
   ),
   {
-    partialize: (state) => ({ nodes: state.nodes, edges: state.edges }),
-    equality: (before, after) => before.nodes === after.nodes && before.edges === after.edges,
-    limit: 100,
-    wrapTemporal: (initialize) => (...args) => {
-      const history = initialize(...args);
-      return {
-        ...history,
-        clear: () => {
-          cancelPendingHistory();
-          history.clear();
-        },
-        undo: (steps) => {
-          flushPendingHistory();
-          history.undo(steps);
-        },
-        redo: (steps) => {
-          flushPendingHistory();
-          history.redo(steps);
-        },
-      };
-    },
-    handleSet: (handleSet) => {
-      return (state) => {
-        // An undo step should restore the state from before the entire burst.
-        pendingHistory ??= () => handleSet(state);
-        clearTimeout(historyTimer);
-        historyTimer = setTimeout(flushPendingHistory, 250);
-      };
+    name: 'nodecraft-storage',
+    partialize: (state) => {
+      // Exclude ALL transient UI/session state — only persist document + settings.
+      // If you forget to exclude something here, the app can reload trapped in
+      // presentation mode, locked canvas, or a now-deleted portal.
+      const {
+        fileHandle: _fileHandle,
+        fileName: _fileName,
+        projectId: _projectId,
+        projectName: _projectName,
+        clipboard: _clipboard,
+        reactFlowInstance: _reactFlowInstance,
+        showHelpModal: _showHelpModal,
+        isAnimatingLayout: _isAnimatingLayout,
+        zoom: _zoom,
+        activeCanvasId: _activeCanvasId,
+        isLocked: _isLocked,
+        presentationMode: _presentationMode,
+        activeFilterTag: _activeFilterTag,
+        lastSavedSnapshot: _lastSavedSnapshot,
+        copiedStyle: _copiedStyle,
+        ...rest
+      } = state;
+      return rest;
     }
   }
 )
