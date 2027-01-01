@@ -395,7 +395,7 @@ export function CanvasContextMenu({
           <button
             onClick={() => {
               if (canvasLocked) return;
-              if (window.confirm('Clear all elements on the canvas? You can undo this with Ctrl+Z.')) {
+              if (window.confirm('Clear all elements on the canvas? This cannot be undone.')) {
                 clearCanvas();
               }
               onClose();

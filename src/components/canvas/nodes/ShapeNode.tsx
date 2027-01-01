@@ -776,9 +776,9 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       const file = event.target.files?.[0];
       if (!file) return;
       // Validate file type and size (2MB limit to avoid localStorage blow-up)
-      if (!file.type.startsWith('image/')) {
+      if (!/^image\/(png|jpeg|jpg|gif|webp)$/i.test(file.type)) {
         setImageError(true);
-        showToast('Unsupported file type — please select an image', 'error');
+        showToast('Unsupported image format — please select a PNG, JPEG, GIF, or WebP image', 'error');
         return;
       }
       if (file.size > 2 * 1024 * 1024) {
@@ -793,8 +793,8 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
       };
       reader.onloadend = () => {
         const result = reader.result as string;
-        // Only allow data:image base64 (from FileReader) — block other schemes
-        if (typeof result === 'string' && result.startsWith('data:image/')) {
+        // Validate against isSafeImageUrl so uploaded data always matches what renders
+        if (typeof result === 'string' && isSafeImageUrl(result)) {
           updateNodeData(id, { imageUrl: result });
           setImageError(false);
         } else {
@@ -858,7 +858,7 @@ function ShapeNodeInner({ id, data, selected, width: nodeWidth, height: nodeHeig
             type="file"
             ref={fileInputRef}
             onChange={handleImageUpload}
-            accept="image/*"
+            accept="image/png,image/jpeg,image/gif,image/webp"
             className="hidden"
           />
 

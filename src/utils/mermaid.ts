@@ -54,9 +54,8 @@ function shapeFromToken(token: string | undefined, fallback: RawNode['shapeType'
 }
 
 function parseLabelText(label: string): { text: string; lines: number } {
-  const unescaped = label.replace(/\\"/g, '"').replace(/<br\s*\/?>/gi, '\n');
-  const lines = unescaped.split('\n');
-  return { text: unescaped.slice(0, 300), lines: lines.length };
+  const text = label.replace(/\\"/g, '"').replace(/<br\s*\/?>/gi, '\n').slice(0, 300);
+  return { text, lines: text.split('\n').length };
 }
 
 function splitStatements(line: string): string[] {
